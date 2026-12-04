@@ -1,10 +1,11 @@
 import express, { type Express, type Request, type Response, type RequestHandler } from 'express';
 import type { BrainEngine } from '../core/engine.ts';
-import { OperationError } from '../core/ops/contract.ts';
+import { OperationError, opError } from '../core/ops/contract.ts';
 import { addMember, bindCredential, disableMember, enableMember, listMembers, setMemberEmail, type BindingPatch } from '../core/access/members.ts';
 import { ATTEST_SYSTEMS, linkMember, linkMemberByEmail, listMemberLinks, parseAttestOps, unlinkMember } from '../core/access/actor.ts';
 import { operationsByName } from '../core/operations.ts';
 import { executeRawJsonb } from '../core/sql-query.ts';
+import { rescopeArchiveBefore } from './archive-rescope.ts';
 
 /**
  * GST-1094 gap 4: owner administration of the people a trusted system serves, over the running server: the attest
@@ -16,6 +17,7 @@ import { executeRawJsonb } from '../core/sql-query.ts';
  * instead of its id. Only here and on the brain host: no MCP operation or OAuth scope reads or sets it.
  */
 export function mountAdminAccess(app: Express, requireAdmin: RequestHandler, engine: BrainEngine): void {
+  const rescopeOnShared = async () => (await import('../core/transcripts/archive.ts')).rescopeArchiveOnShared(engine);
   app.get('/admin/api/access/members', requireAdmin, async (req, res) => {
     await answer(res, false, async () => ({ members: await listMembers(engine, { includeRemoved: req.query.all === '1' || req.query.all === 'true' }) }));
   });
@@ -29,18 +31,19 @@ export function mountAdminAccess(app: Express, requireAdmin: RequestHandler, eng
     if (action === 'add' && req.body.groups !== undefined && !(Array.isArray(req.body.groups) && req.body.groups.every((g: unknown) => typeof g === 'string'))) return refuse(res, 'groups must be an array of group ids.');
     await answer(res, true, async () => {
       if (action === 'add') {
-        const result = await addMember(engine, id, { name: req.body.name, email: req.body.email, groups: req.body.groups });
+        const result = await addMember(engine, id, { name: req.body.name, email: req.body.email, groups: req.body.groups, beforeWrite: () => rescopeArchiveBefore(engine, id, 'add') });
         await audit(engine, 'member_add', { member: result.member.id, groups_created: result.groups_created });
-        return { applied: true, ...result };
+        return { applied: true, ...result, archive_rescope: await rescopeOnShared() };
       }
       if (action === 'set') {
         const result = await setMemberEmail(engine, id, req.body.email);
         if (result.changed) await audit(engine, 'member_set', { member: result.member.id, email: result.member.email === null ? 'cleared' : 'declared' });
         return { applied: result.changed, ...result };
       }
+      if (action === 'enable') await rescopeArchiveBefore(engine, id, 'enable');
       const member = await (action === 'disable' ? disableMember : enableMember)(engine, id);
       await audit(engine, `member_${action}`, { member: member.id });
-      return { applied: true, member };
+      return { applied: true, member, ...(action === 'enable' ? { archive_rescope: await rescopeOnShared() } : {}) };
     });
   });
 
@@ -84,7 +87,44 @@ export function mountAdminAccess(app: Express, requireAdmin: RequestHandler, eng
         tokenImplications: 'Takes effect on the next request; a client that newly holds the right takes a new token with grant_type=client_credentials.' };
     });
   });
+
+  app.get('/admin/api/access/handover/:id', requireAdmin, async (req, res) => {
+    await answer(res, false, async () => {
+      const { handoverStatus } = await import('../core/access/handover.ts');
+      return { ...(await handoverStatus(engine, String(req.params.id))) };
+    });
+  });
+
+  app.post('/admin/api/access/handover', requireAdmin, express.json(), async (req, res) => {
+    const body = req.body ?? {};
+    const { member, set, expect, undo } = body;
+    const unknown = Object.keys(body).find(key => !HANDOVER_FIELDS.includes(key));
+    if (unknown !== undefined) return refuse(res, `Unknown field ${unknown}: a handover takes member, set, expect and undo.`);
+    if (member !== undefined && (typeof member !== 'string' || !member)) return refuse(res, 'member must be a member id.');
+    if (undo !== undefined && (typeof undo !== 'string' || !undo)) return refuse(res, 'undo must be a handover id.');
+    if (member === undefined && undo === undefined) return refuse(res, 'A handover needs member (or undo with the handover id to reverse).');
+    if (expect !== undefined && (typeof expect !== 'string' || !expect)) return refuse(res, 'expect must be the plan_hash a preview returned.');
+    if (set !== undefined && !(Array.isArray(set) && set.every((s: unknown) => typeof s === 'string'))) return refuse(res, 'set must be an array of <group>=<choice> strings.');
+    if (undo !== undefined && set !== undefined) return refuse(res, 'undo restores what the handover recorded; it takes no set.');
+    await answer(res, expect !== undefined, async () => {
+      const lib = await import('../core/access/handover.ts');
+      const original = undo === undefined ? undefined : await lib.getHandover(engine, undo);
+      if (original && member !== undefined && member !== original.member_id) throw opError('invalid_params', `Handover ${original.id} belongs to ${original.member_id}, not ${member}.`, 'Name the member the handover was for, or leave member out.');
+      const who: string = original?.member_id ?? member;
+      const previewCommand = 'POST /admin/api/access/handover ' + JSON.stringify({ member: who, ...(set ? { set } : {}), ...(undo ? { undo } : {}) });
+      if (expect === undefined) {
+        if (original) return { ...(await lib.previewUndo(engine, original.id)), applied: false };
+        return { ...(await lib.previewHandover(engine, who, lib.parseChoices(set ?? []))), applied: false };
+      }
+      const { ownerContext } = await import('./memory-proposals.ts');
+      const record = await lib.applyHandover(engine, who, { ctx: await ownerContext(engine, false), expect, previewCommand, ...(original ? { undo: original } : {}) });
+      await audit(engine, original ? 'member_handover_undo' : 'member_handover', { member: record.member_id, handover_id: record.id, ...(original ? { undo_of: original.id } : {}), state: record.state, items: record.items.length });
+      return { applied: true, ...record };
+    }, 'Read the handover (GET /admin/api/access/handover/<id>)');
+  });
 }
+
+const HANDOVER_FIELDS = ['member', 'set', 'expect', 'undo'];
 
 const PROPOSAL_PAGE = 50;
 const PROPOSAL_DECISION_FIELDS = ['action', 'reason', 'dryRun'];
@@ -137,6 +177,70 @@ export function mountAdminMemoryProposals(app: Express, requireAdmin: RequestHan
       if (applied) await audit(engine, `proposal_${action}`, { request_id: row.request_id, kind: row.kind, slug: row.slug, member: row.member_id, state: result.status });
       return { applied, ...result, ...(action === 'approve' && lib.approveFailed(result) ? { outcome: 'failed' } : {}) };
     }, 'Show the proposal (GET /admin/api/memory-proposals/<request_id>)');
+  });
+}
+
+/**
+ * L1: the owner session's approval of a pending agent policy revision, the remote twin of gbrain policy accept. The
+ * owner session is the owner, so the session itself is the confirmation; the approval binds the one revision named,
+ * which must be the policy page's current revision, and leaves one audit row.
+ */
+export function mountAdminPolicy(app: Express, requireAdmin: RequestHandler, engine: BrainEngine): void {
+  app.get('/admin/api/policy', requireAdmin, async (_req, res) => {
+    await answer(res, false, async () => {
+      const { POLICY_SCOPES, resolvePolicy } = await import('../core/policy/store.ts');
+      const { enforcementMode } = await import('../core/policy/enforcement.ts');
+      const served = await Promise.all(POLICY_SCOPES.map(s => resolvePolicy(engine, s)));
+      return { enforcement: await enforcementMode(engine), scopes: served.map(p => ({ scope: p.scope, state: p.state, served_revision: p.served_revision, page_revision: p.page_revision, rules: p.rules })) };
+    });
+  });
+
+  app.post('/admin/api/policy/accept', requireAdmin, express.json(), async (req, res) => {
+    const body = req.body ?? {};
+    const { scope = 'owner', revision } = body;
+    if (scope !== 'owner' && scope !== 'company') return refuse(res, 'scope must be owner or company.');
+    if (typeof revision !== 'string' || !revision) return refuse(res, 'revision is required: the pending revision gbrain policy status shows.');
+    const unknown = Object.keys(body).find(key => key !== 'scope' && key !== 'revision');
+    if (unknown !== undefined) return refuse(res, `Unknown field ${unknown}: an approval takes scope and revision.`);
+    await answer(res, true, async () => {
+      const { acceptRevision } = await import('../core/policy/store.ts');
+      const { ownerSessionProof } = await import('../core/policy/authority.ts');
+      const result = await acceptRevision(engine, scope, revision, { proof: digest => ownerSessionProof(digest, 'admin-api') });
+      if (result.status === 'approved') await audit(engine, 'policy_accept', { scope, revision: result.revision, digest: result.digest });
+      // The harness hooks read served.json: a change made in the owner session reaches them now, not at the next refresh.
+      await (await import('../core/policy/served.ts')).tryPublishServedPolicy(engine);
+      return { applied: result.status === 'approved', ...result };
+    }, 'Read the policy state (GET /admin/api/policy)');
+  });
+
+  app.post('/admin/api/policy/enforce', requireAdmin, express.json(), async (req, res) => {
+    const body = req.body ?? {};
+    const unknown = Object.keys(body).find(key => key !== 'mode');
+    if (unknown !== undefined) return refuse(res, `Unknown field ${unknown}: an enforcement change takes mode.`);
+    const { parseEnforcementMode, setEnforcement } = await import('../core/policy/enforcement.ts');
+    const mode = parseEnforcementMode(body.mode);
+    if (!mode) return refuse(res, 'mode must be advisory, enforced or host.');
+    await answer(res, true, async () => {
+      const { ownerSessionProof } = await import('../core/policy/authority.ts');
+      const result = await setEnforcement(engine, mode, { proof: digest => ownerSessionProof(digest, 'admin-api') });
+      if (result.status === 'changed') await audit(engine, 'policy_enforce', { mode, was: result.was });
+      await (await import('../core/policy/served.ts')).tryPublishServedPolicy(engine);
+      return { applied: result.status === 'changed', ...result };
+    }, 'Read the policy state (GET /admin/api/policy)');
+  });
+
+  app.post('/admin/api/policy/approve', requireAdmin, express.json(), async (req, res) => {
+    const body = req.body ?? {};
+    const unknown = Object.keys(body).find(key => key !== 'approval_id');
+    if (unknown !== undefined) return refuse(res, `Unknown field ${unknown}: an approval takes approval_id.`);
+    if (typeof body.approval_id !== 'string' || !body.approval_id) return refuse(res, 'approval_id is required: the id policy_approval_required named.');
+    await answer(res, true, async () => {
+      const { approveAction } = await import('../core/policy/approvals.ts');
+      const { ownerSessionProof } = await import('../core/policy/authority.ts');
+      const record = await approveAction(engine, body.approval_id, { proof: digest => ownerSessionProof(digest, 'admin-api') });
+      await audit(engine, 'policy_approve', { approval_id: record.id, op: record.op });
+      return { applied: true, approval_id: record.id, op: record.op, effect: record.effect, valid_until: record.valid_until };
+    }, 'Read the policy state (GET /admin/api/policy)');
   });
 }
 

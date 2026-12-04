@@ -1,0 +1,16 @@
+/** The access control members. Part of the member-to-family map composed in ../members.ts. */
+import type { BrainEngine } from '../../engine.ts';
+import type { MemberClass } from '../members.ts';
+
+export const ACCESS_MEMBERS = {
+  readLiveMember: 'access_control',
+  readFolderAccess: 'access_control',
+  hasLabelledOnlyMember: 'access_control',
+  // Served by the store (store-members/access.ts); whoami's `shared`.
+  hasNonOwnerAccessHolder: 'access_control',
+  readMayActFor: 'access_control',
+  readAudiencePrincipals: 'access_control',
+  readAccessMembers: 'access_control',
+  listAccessTokens: 'minion_queue',
+  readLinkedMember: 'access_control',
+} as const satisfies Partial<Record<keyof BrainEngine, MemberClass>>;

@@ -84,6 +84,8 @@ const VALID_UNTIL_WRITE_ALLOWLIST: ReadonlySet<string> = new Set([
   'src/core/cycle/extract-facts.ts',
   'src/core/cycle/phases/consolidate.ts',
   'src/core/engine-sql/facts.ts', // #7214: insertFact's supersede closes the retired interval at the replacement's valid_from
+  'src/core/engine-sql/facts-purge.ts', // the withdrawal expiry statement (expireFactsByWithdrawal), the same explicit user retraction as facts/withdrawal.ts
+  'src/core/engine-sql/facts-trust.ts', // the decide supersede and its undo and the forget expiries, the same user-run writes as facts/proposal-supersede.ts and facts/forget.ts
   'src/core/facts/forget.ts',
   'src/core/facts/insert-guard-schema.ts',
   'src/core/facts/proposal-supersede.ts',
@@ -91,12 +93,14 @@ const VALID_UNTIL_WRITE_ALLOWLIST: ReadonlySet<string> = new Set([
   'src/core/facts/withdrawal-schema.ts',
   'src/core/generations/adapters/fact-rows.ts',
   'src/core/persistence/canonical-projections.ts',
+  'src/core/persistence/connector-fact-retirement.ts', // GST-3256: a connector expires only rows whose source is exactly its own provenance; no withdrawal record
   'src/core/persistence/facts-prepare.ts', // #7214: a published supersession closes the retired interval (supersededValidUntil)
   'src/core/persistence/loop-fact-retirement.ts',
   'src/core/persistence/memory-prepare.ts', // #7214: remember (replaces or cosine) closes the retired interval (supersededValidUntil)
   'src/core/persistence/prepared-maintenance.ts',
   'src/core/postgres-engine.ts',
   'src/core/pglite-engine.ts',
+  'src/core/pglite-fresh-schema.generated.ts', // GST-4901: generated fresh-PGLite SQL mirror of allow-listed facts/withdrawal-schema.ts and facts/insert-guard-schema.ts triggers
   'src/core/repair/consolidate-ties.ts',
   'src/core/repair/unwithdrawn-facts.ts',
 ]);

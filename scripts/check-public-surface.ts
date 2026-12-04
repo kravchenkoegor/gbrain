@@ -32,6 +32,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { CHANGELOG_FRAGMENT_DIR, FRAGMENT_DIR, ID, parseNoticeFragment } from './build-behavior-changes.ts';
 import { MANIFEST, SURFACES, type PublicSurface, type Surface } from './build-public-surface.ts';
+import { resolveMergeBase, runGitFetch, withShallowFetchLock } from './lib/git-merge-base.ts';
 
 export const DEPRECATION_DIR = 'deprecations.d';
 export const GOLDEN_DIRS = ['test/fixtures/goldens/cli/', 'test/fixtures/agent-contract/'];
@@ -39,7 +40,7 @@ export const NO_BEHAVIOR_CHANGE = /<!--\s*public-surface:\s*no-behavior-change:\
 const NOTICE_DAYS = 14;
 const SEE = 'See:  docs/STABILITY.md#what-stays-the-same-on-stable and deprecations.d/README.md';
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
-const RECORD_SURFACES: readonly string[] = [...SURFACES, 'page-format', 'json-field'];
+const RECORD_SURFACES: readonly string[] = [...SURFACES, 'page-format', 'bundled-skill'];
 
 export interface Deprecation { id: string; surface: string; name: string; owner: string; remove_after: string }
 
@@ -81,13 +82,17 @@ export function main(opts: { cwd?: string; env?: Record<string, string | undefin
   let fetchError = '';
   const fetch = (seconds: number, ...args: string[]): 'ok' | 'timeout' | 'failed' => {
     fetchError = '';
-    const r = spawnSync('git', ['fetch', '--no-tags', '--quiet', ...args], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'], timeout: fetchTimeout(seconds) * 1000, killSignal: 'SIGKILL' });
-    if (r.status === 0) return 'ok';
-    if ((r.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT') return 'timeout';
-    fetchError = (r.stderr ?? '').split('\n').map(l => l.trim()).filter(Boolean).slice(-4).join(' / ').slice(-600);
-    return 'failed';
+    const timeout = fetchTimeout(seconds);
+    const lockWait = Math.max(timeout, fetchTimeout(30) * 2 + 10);
+    const locked = withShallowFetchLock(root, lockWait, () => runGitFetch(root, timeout, args));
+    if (!locked.acquired) {
+      fetchError = 'timed out waiting for gbrain-deepen.lock';
+      return 'timeout';
+    }
+    fetchError = locked.value.error;
+    return locked.value.outcome;
   };
-  const logFetchError = (result: string | null) => { if (result === 'failed' && fetchError) log(`git: ${fetchError}`); };
+  const logFetchError = (result: string | null) => { if ((result === 'failed' || result === 'timeout') && fetchError) log(`git: ${fetchError}`); };
   const ref = env.GBRAIN_SURFACE_BASE_REF || 'origin/master';
   if (!git('rev-parse', '--verify', '-q', `${ref}^{commit}`).ok) {
     if (env.CI === 'true') {
@@ -98,29 +103,18 @@ export function main(opts: { cwd?: string; env?: Record<string, string | undefin
     log(`GBRAIN_CHECK_SKIPPED: base ref ${ref} unavailable`);
     return 0;
   }
-  let mergeBase = git('merge-base', ref, 'HEAD');
-  let deepened: ReturnType<typeof fetch> | null = null;
-  if (!mergeBase.ok && git('rev-parse', '--is-shallow-repository').out.trim() === 'true') {
-    const tip = git('rev-parse', `${ref}^{commit}`).out.trim();
-    const parents = git('cat-file', '-p', 'HEAD').out.split('\n').filter(l => l.startsWith('parent ')).map(l => l.slice('parent '.length));
-    if (parents.includes(tip)) mergeBase = { ok: true, out: tip, err: '' };
-    for (const depth of [200, 2000]) {
-      if (mergeBase.ok || deepened === 'timeout') break;
-      deepened = fetch(30, '--filter=blob:none', `--deepen=${depth}`, 'origin', git('rev-parse', 'HEAD').out.trim(), tip);
-      mergeBase = git('merge-base', ref, 'HEAD');
-    }
-  }
-  if (!mergeBase.ok) {
+  const mb = resolveMergeBase({ root, ref, timeoutSeconds: fetchTimeout(30) });
+  if (!mb.ok) {
     if (env.CI === 'true') {
-      log(`FAIL: check-public-surface: no merge base between HEAD and ${ref}, ${deepened === 'timeout' ? `because the fetch that deepens the clone timed out after ${fetchTimeout(30)} s` : 'even after deepening the clone'}.`);
-      logFetchError(deepened);
+      log(`FAIL: check-public-surface: no merge base between HEAD and ${ref}, ${mb.deepened === 'timeout' ? `because the fetch that deepens the clone timed out after ${mb.timeoutSeconds} s` : 'even after deepening the clone'}.`);
+      if (mb.fetchError) log(`git: ${mb.fetchError}`);
       log('Fix:  fetch more history in the workflow (actions/checkout fetch-depth: 0)');
       return 1;
     }
     log(`GBRAIN_CHECK_SKIPPED: no merge base between HEAD and ${ref}`);
     return 0;
   }
-  const base = mergeBase.out.trim();
+  const base = mb.base;
   let unreadable: { path: string; error: string } | null = null;
   const onBase = (path: string) => {
     const listed = git('ls-tree', '-z', '--name-only', base, '--', path);
@@ -211,10 +205,10 @@ export function main(opts: { cwd?: string; env?: Record<string, string | undefin
       || (surface === 'exit-code' ? name in (stable['exit-code'] ?? {}) && stable['exit-code'][name] !== head['exit-code']?.[name] : (stable[surface as Exclude<Surface, 'exit-code'>] ?? []).includes(name));
     for (const { surface, name } of dropped) {
       if (!onStable(surface, name) || (exceptions.has('revert') && !stable)) continue;
-      const parent = surface === 'cli-flag' ? { surface: 'cli-command', name: name.slice(0, name.lastIndexOf(' --')) }
-        : surface === 'mcp-param' ? { surface: 'mcp-tool', name: name.slice(0, name.indexOf('.')) } : null;
+      const coveredByParent = (r: Deprecation) => (r.surface === 'cli-command' && (surface === 'cli-command' || surface === 'cli-flag') && name.startsWith(`${r.name} `))
+        || (r.surface === 'mcp-tool' && surface === 'mcp-param' && name.startsWith(`${r.name}.`));
       const record = [...records.values()].find(r => r.surface === surface && r.name === name)
-        ?? [...records.values()].find(r => parent && r.surface === parent.surface && r.name === parent.name);
+        ?? [...records.values()].find(coveredByParent);
       if (!record) problems.push(`${surface} \`${name}\` is removed or changed with no ${DEPRECATION_DIR}/<id>.md naming it (surface: ${surface}, name: ${name})${exceptions.has('revert') ? '; it is on stable, so exception: revert does not cover it' : ''}`);
       else if (!matured(record)) problems.push(`${surface} \`${name}\` is removed before its record ${DEPRECATION_DIR}/${record.id}.md allows it (remove_after ${record.remove_after}); keep it working with a warning until then`);
     }

@@ -137,9 +137,8 @@ export interface SiblingIdentity {
 export async function readSiblingIdentity(engine: BrainEngine, sourceId: string, row: { slug: string; title: string | null },
   opts: { excludePrivate: boolean; excludeQuarantined?: boolean; policy?: MentionPolicy; pack?: PackTypes | null }): Promise<SiblingIdentity> {
   const siblings = await readIdentitySiblings(engine, sourceId, row, opts);
-  const aliasRows = await engine.executeRaw<SiblingIdentity['aliasRows'][number]>(
-    `SELECT slug, alias_norm, origin, alias_text FROM page_aliases WHERE source_id = $1 AND slug = ANY($2::text[]) ORDER BY alias_norm`,
-    [sourceId, [row.slug, ...siblings.pages.map(p => p.slug)]]).catch(() => []);
+  const aliasRows: SiblingIdentity['aliasRows'] = await engine.readEntityAliasRows(sourceId, [row.slug, ...siblings.pages.map(p => p.slug)])
+    .catch(() => []);
   if (!siblings.pages.length && !siblings.capped) return { aliasRows };
   return {
     aliasRows,
@@ -166,7 +165,7 @@ async function excerptSource(engine: BrainEngine, snapshot: PageSnapshot): Promi
 /** The card's identity fields for `row`. Fail-soft: a failed read leaves the field out. */
 export async function readCardIdentity(engine: BrainEngine, sourceId: string,
   row: { slug: string; title: string | null; compiled_truth: string | null },
-  opts: { excludePrivate: boolean; excludeQuarantined?: boolean; surfaceCeiling?: 'verbs' | 'starter' | 'full'; aka: string[];
+  opts: { excludePrivate: boolean; excludeQuarantined?: boolean; surfaceCeiling?: 'verbs' | 'core' | 'starter' | 'full'; aka: string[];
     /** GST-2891: the caller's fact reads are world-only, so the fence rows held from it leave the excerpt. */ hideHeld?: boolean }): Promise<CardIdentity> {
   const { aliasRows, identity_siblings } = await readSiblingIdentity(engine, sourceId, row, { excludePrivate: opts.excludePrivate, excludeQuarantined: opts.excludeQuarantined });
   const siblingPages = identity_siblings?.pages ?? [];

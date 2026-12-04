@@ -13,6 +13,8 @@
 import type { BrainEngine } from '../engine.ts';
 import type { ChunkInput, CRMode } from '../types.ts';
 import { jsonRowBatches } from '../batch-rows.ts';
+import { readPartialEmbedProgress } from '../ai/embed-batch-plan.ts';
+import { BudgetExhausted } from '../budget/budget-tracker.ts';
 import { wrapChunkTextsForStoredMode } from '../embedding-context.ts';
 import { embeddingInputHash, plainEmbeddingTier } from '../embedding-input-hash.ts';
 import { meterPageBatch, spendGrant } from '../page-embedding-budget.ts';
@@ -23,20 +25,12 @@ import { chunkGenerationFilter, currentTextProjectionFilter } from '../search/sa
 import { buildSegmentedProjection } from './projection.ts';
 import { isSegmentedPage } from './page-shape.ts';
 import type { BodyStorage } from './types.ts';
+import type { SegmentedEmbedPage, SegmentedEmbedRef } from './types.ts';
 
 /** Stale rows read and embedded per provider round trip. */
 export const SEGMENTED_EMBED_BATCH_ROWS = 500;
 
-/** The page fields a segmented embed reads: metadata only, never the body. */
-export interface SegmentedEmbedPage {
-  id: number;
-  slug: string;
-  source_id: string;
-  title: string;
-  contextual_retrieval_mode: CRMode | null;
-  body_storage: 'segmented';
-  body_bytes: number;
-}
+export type { SegmentedEmbedPage } from './types.ts';
 
 export interface SegmentedStaleRow { chunk_index: number; chunk_text: string; chunk_source: string }
 
@@ -53,15 +47,9 @@ export interface SegmentedEmbedOpts {
   whileWaiting?: () => Promise<void>;
 }
 
-/** A segmented page that is live, sealed and in a live source, by id or by source and slug; null otherwise (inline pages included). */
-export async function readSegmentedEmbedPage(engine: Pick<BrainEngine, 'executeRaw'>,
-  ref: { id: number } | { sourceId: string; slug: string }): Promise<SegmentedEmbedPage | null> {
-  const [where, params] = 'id' in ref ? ['p.id = $1', [ref.id]] : ['p.source_id = $1 AND p.slug = $2', [ref.sourceId, ref.slug]];
-  const [row] = await engine.executeRaw<{ id: number; slug: string; source_id: string; title: string; contextual_retrieval_mode: CRMode | null; body_bytes: number | string }>(
-    `SELECT p.id, p.slug, p.source_id, p.title, p.contextual_retrieval_mode, p.body_bytes
-       FROM pages p JOIN sources s ON s.id = p.source_id
-      WHERE ${where} AND p.body_storage = 'segmented' AND p.deleted_at IS NULL AND NOT s.archived AND ${currentTextProjectionFilter('p')}`, params);
-  return row ? { ...row, id: Number(row.id), body_storage: 'segmented', body_bytes: Number(row.body_bytes) } : null;
+/** A segmented page that is live, sealed and in a live source, by id or by source and slug; null otherwise (inline pages included). The read is the engine's (engine-sql/page-body.ts). */
+export function readSegmentedEmbedPage(engine: Pick<BrainEngine, 'readSegmentedEmbedPage'>, ref: SegmentedEmbedRef): Promise<SegmentedEmbedPage | null> {
+  return engine.readSegmentedEmbedPage(ref);
 }
 
 /**
@@ -120,7 +108,7 @@ export async function listSegmentedStaleRows(engine: Pick<BrainEngine, 'executeR
  * nothing to embed.
  */
 export async function embedSegmentedRows(engine: BrainEngine, page: SegmentedEmbedPage, listed: readonly SegmentedStaleRow[],
-  opts: SegmentedEmbedOpts & { includeEmbedded?: boolean }): Promise<{ pending: number; installed: number; busy?: true } | null> {
+  opts: SegmentedEmbedOpts & { includeEmbedded?: boolean }): Promise<{ pending: number; installed: number; busy?: true; budgetStopped?: true; budgetError?: BudgetExhausted } | null> {
   if (listed.length === 0) return { pending: 0, installed: 0 };
   await using lease = await acquirePageEmbeddingLease(engine, page.id, { signal: opts.signal, whileWaiting: opts.whileWaiting });
   if (lease.busy) return { pending: listed.length, installed: 0, busy: true };
@@ -132,15 +120,35 @@ export async function embedSegmentedRows(engine: BrainEngine, page: SegmentedEmb
   const metered = await meterPageBatch(engine, page, rows, { signature: opts.signature ?? null, approvedCapUsd: opts.approvedCapUsd });
   if (!metered) return null;
   const chunks = metered.chunks;
-  const vectors = await spendGrant(metered.grant, () => opts.embedFn(wrapChunkTextsForStoredMode(page, chunks), { abortSignal: opts.signal }));
-  if (vectors.length !== chunks.length || vectors.some(v => !v?.length || !v.every(Number.isFinite))) {
+  let vectors: (Float32Array | null)[];
+  let budgetStopError: BudgetExhausted | null = null;
+  try {
+    vectors = await spendGrant(metered.grant, () => opts.embedFn(wrapChunkTextsForStoredMode(page, chunks), { abortSignal: opts.signal }));
+  } catch (error) {
+    const partial = readPartialEmbedProgress(error);
+    if (!(error instanceof BudgetExhausted) || !partial || partial.completed === 0 || partial.vectors.length !== chunks.length) throw error;
+    vectors = partial.vectors;
+    budgetStopError = error;
+  }
+  if (vectors.length !== chunks.length || vectors.some(v => v === null ? budgetStopError === null : (!v?.length || !v.every(Number.isFinite)))) {
     throw new Error('Embedding provider returned an incomplete or invalid batch');
   }
   const tier = plainEmbeddingTier(page.contextual_retrieval_mode);
   const provenance = embeddingInputContext(target, page.title, null, []);
-  return { pending: rows.length, installed: await installSegmentedVectors(engine, page, target, chunks.map((chunk, i) => ({ chunk_index: chunk.chunk_index,
-    chunk_text: chunk.chunk_text, vector: vectors[i]!, hash: embeddingInputHash(provenance, tier, chunk), expected: asRead.get(chunk.chunk_index) ?? null })),
-    async tx => { await lease.assertHeld(tx); await opts.beforeInstall?.(tx); }) };
+  const updates: SegmentedVectorUpdate[] = [];
+  for (let i = 0; i < chunks.length; i++) {
+    const vector = vectors[i];
+    if (!vector) continue;
+    const chunk = chunks[i]!;
+    updates.push({ chunk_index: chunk.chunk_index, chunk_text: chunk.chunk_text, vector, hash: embeddingInputHash(provenance, tier, chunk), expected: asRead.get(chunk.chunk_index) ?? null });
+  }
+  const budgetStopped = budgetStopError !== null;
+  return {
+    pending: rows.length,
+    installed: await installSegmentedVectors(engine, page, target, updates,
+      async tx => { await lease.assertHeld(tx); await opts.beforeInstall?.(tx); }),
+    ...(budgetStopError ? { budgetStopped: true as const, budgetError: budgetStopError } : {}),
+  };
 }
 
 /** The recorded embedding input of a segmented page's live rows at `chunkIndexes`, as read now (null: none recorded). */
@@ -236,6 +244,7 @@ export async function embedSegmentedPage(engine: BrainEngine, page: SegmentedEmb
     if (done === null) return { embedded, complete: false, stopped: 'budget' };
     if (done.busy) return { embedded, complete: false, stopped: 'busy' };
     embedded += done.installed;
+    if (done.budgetStopped) return { embedded, complete: false, stopped: 'budget' };
     if (done.pending > 0 && done.installed === 0) return { embedded, complete: false, stopped: 'page_moved' };
     if (done.installed < done.pending) return { embedded, complete: false, stopped: 'budget' };
     before = rows[rows.length - 1]!.chunk_index;

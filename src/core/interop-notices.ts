@@ -9,7 +9,7 @@
  */
 import { cliRenderContext, renderNotice, type Action, type Notice } from './agent-output.ts';
 import { renderCliNotices } from './agent-markers.ts';
-import { isInteractive } from './interaction.ts';
+import { isHumanTerminal } from './interaction.ts';
 import type { GBrainConfig } from './config.ts';
 import type { ExplicitReadBinding } from './ops/contract.ts';
 import { configReadiness } from './readiness.ts';
@@ -43,7 +43,9 @@ export const DEGRADED_STAGE_GUIDANCE: Readonly<Record<RecallStage, StageGuidance
   rescore_skipped: { why: 'the rescoring pass was skipped', fix: 'doctor' },
   vector_arm_failed: { why: 'the vector retrieval arm failed', fix: 'doctor' },
   keyword_arm_failed: { why: 'the keyword retrieval arm failed', fix: 'doctor' },
+  supersede_check_failed: { why: 'the check for pages a newer page replaced failed, so results may include outdated pages that are neither flagged superseded nor ranked below their replacement; if currency matters, repeat the call', fix: 'doctor' },
   title_arm_failed: { why: 'the title retrieval arm failed', fix: 'doctor' },
+  entity_lookup_failed: { why: 'the page lookup for this name failed, so "not found" cannot be told from a lookup that did not run; that is not evidence the entity is absent', fix: 'doctor' },
   budget_dropped_all: { why: 'the token budget dropped every result; raise the budget parameter to see them', fix: null },
   budget_truncated: { why: 'the token budget cut some results; raise the budget parameter to see more', fix: null },
   keyword_zero: { why: 'keyword matching found nothing for these terms', fix: null },
@@ -61,7 +63,7 @@ export const DEGRADED_STAGE_GUIDANCE: Readonly<Record<RecallStage, StageGuidance
   saved_facts_withheld: { why: 'saved facts could not be checked for third-party text to quote, so they were withheld; the page results are complete', fix: 'doctor' },
   fact_observed_date_unavailable: { why: 'when saved facts were said could not be read, so their date headers show observed unknown; that is not evidence the date is unknown', fix: 'doctor' },
   contested_unavailable: { why: 'whether saved facts are disputed by another saved fact could not be checked, so no fact row carries a contested label; that is not evidence none is disputed', fix: 'doctor' },
-  facts_history_unavailable: { why: 'the saved values a history question asks about (every job title, employer or city of the named person or company) could not be read, so the facts block may be missing some; that is not evidence the brain has none', fix: 'doctor' },
+  facts_history_unavailable: { why: 'the saved values or dated facts a history question asks about for the named entity could not be read, so the facts block may be missing some; that is not evidence the brain has none', fix: 'doctor' },
   deadline: { why: 'the pack hit its time limit and is partial', fix: null },
   server_budget: { why: 'the server ran out of time budget for this pack', fix: null },
   no_query_terms: { why: 'the question has no searchable words and semantic search did not run, so no saved fact could be ranked against it', fix: 'embeddings' },
@@ -357,6 +359,31 @@ export function privateFactNotice(factId?: string | number): Notice {
 }
 
 /**
+ * Lane 3 P1: on a brain with no person members an unbound remote credential speaks for the owner, so its profile
+ * writes land on the owner's profile, but it reads world facts only. A private profile fact (allergies by default) is
+ * then saved and never read back: remember says so once per session (no count), and context_pack {profile: true}
+ * names how many of the owner's private profile rows it left out. Private facts stay private; the fix binds the
+ * credential to the owner.
+ */
+export function profilePrivateHiddenNotice(hidden?: number): Notice {
+  const what = hidden === undefined
+    ? 'This private profile fact is saved on the owner\'s profile, but this credential cannot read it back'
+    : `${hidden} private profile fact${hidden === 1 ? ' is' : 's are'} on the owner's profile and left out of this read`;
+  return {
+    code: 'profile_private_hidden',
+    kind: 'info',
+    ...(hidden === undefined ? { dedupe_key: 'remember' } : {}),
+    why: `${what}: the credential is not bound to the brain owner, so it reads world-visible facts only (allergy facts are private by default). A missing allergy or constraint in its profile does not mean there is none. Tell the user; the owner lets this credential read them by naming an owner member and binding the credential to it.`,
+    fix: {
+      argv: ['gbrain', 'access', 'owner', 'set', '<member>'],
+      inputs: [{ name: 'member', how: 'The brain owner\'s enabled member id; on a brain with no members, add one first with gbrain access member add <id>. Then bind this credential: gbrain auth rescope --token <name> --member <member>.' }],
+      consent: [], actor: 'host_admin', requires_exclusive: false, docs: 'docs/guides/profile.md#who-a-profile-belongs-to',
+      why: 'Names the brain owner; a credential bound to that member then reads the owner\'s private profile facts.',
+    },
+  };
+}
+
+/**
  * GST-2446: remember saved a fact for an entity that has no page, on a source whose pages are in Git. Once per entity
  * per session. GST-2492: a fact held in Git (on memory/unattributed) needs nothing, so the notice only says where it is
  * and when it moves; a fact in the database alone needs the user's word, so the step asks before creating the page.
@@ -398,7 +425,7 @@ function factsDegradedReason(r: Record<string, unknown>): string | undefined {
 /** Did this call run keyword-only because the brain opted out of embedding (not a missing or failing provider)? */
 export function embeddingOptedOutFor(op: string, result: unknown, meta: Record<string, unknown>): boolean {
   const r = (result && typeof result === 'object' ? result : {}) as Record<string, unknown>;
-  if (op === 'search' || op === 'query') {
+  if (op === 'search' || op === 'query' || op === 'find_experts') {
     const retrieval = meta.retrieval as { degraded?: Array<{ stage?: string; reason?: string }> } | undefined;
     return (retrieval?.degraded ?? []).some(d => d.reason === 'embedding_disabled');
   }
@@ -432,6 +459,15 @@ export function recallStagesFor(op: string, result: unknown, meta: Record<string
 }
 
 /**
+ * Ops whose keyword-only run on a brain that turned embeddings off on purpose is not degraded (degraded-stamp.ts
+ * stamps nothing for it either): their notice leaves out the keyword-only stage and the keyword arm finding nothing
+ * (`keyword_zero`, a true negative there), so a call with no other stage gets no `degraded_recall`. `_meta.retrieval`
+ * and recall's `search_degraded` still record that the search was keyword-only.
+ */
+const KEYWORD_ONLY_BY_CHOICE_OPS: ReadonlySet<string> = new Set(['search', 'query', 'find_experts', 'recall']);
+const KEYWORD_ONLY_STAGES: ReadonlySet<string> = new Set(['embed_unavailable', 'keyword_only_no_embedding_provider', 'keyword_zero']);
+
+/**
  * The MCP dispatch producer (one call per successful tool call): the
  * `degraded_recall` notice on search/query/recall/think/context_pack and
  * `source_binding_narrowed` on an empty bound stdio read. Never throws.
@@ -443,10 +479,14 @@ export function recallInteropNotices(
   try {
     const out: Notice[] = [];
     const entries = (meta.retrieval as { degraded?: Array<{ stage?: string; reason?: string }> } | undefined)?.degraded ?? [];
-    const stages = recallStagesFor(op, result, meta, opts.config).map(stage => entries.find(d => d.stage === stage) ?? stage);
+    const optedOut = embeddingOptedOutFor(op, result, meta);
+    const keywordOnlyByChoice = optedOut && KEYWORD_ONLY_BY_CHOICE_OPS.has(op);
+    const stages = recallStagesFor(op, result, meta, opts.config)
+      .filter(stage => !(keywordOnlyByChoice && KEYWORD_ONLY_STAGES.has(stage)))
+      .map(stage => entries.find(d => d.stage === stage) ?? stage);
     const { _meta: _ignored, ...args } = params;
     const coverage = (meta.retrieval as { coverage?: RetrievalCoverage } | undefined)?.coverage;
-    const degraded = degradedRecallNotice(stages, { ...opts, optedOut: embeddingOptedOutFor(op, result, meta), retry: { op, args }, coverage });
+    const degraded = degradedRecallNotice(stages, { ...opts, optedOut, retry: { op, args }, coverage });
     if (degraded) out.push(degraded);
     const narrowed = opts.transport === 'stdio' ? sourceBindingNarrowedNotice(op, params, result, opts.binding) : null;
     if (narrowed) out.push(narrowed);
@@ -529,14 +569,15 @@ export function hiddenTakesNotice(hidden: { pages: string[]; count: number }, ro
  * stdout, and a `--json` invocation keeps stdout for its document (stderr).
  * Never throws.
  */
-export function writeCliNotices(notices: readonly Notice[]): void {
+export function writeCliNotices(notices: readonly Notice[], opts: { tty?: boolean } = {}): void {
   try {
     if (notices.length === 0) return;
     const rendered = notices.map(n => renderNotice(n, cliRenderContext()));
     const args = process.argv.slice(2);
     const end = args.indexOf('--');
     const json = (end < 0 ? args : args.slice(0, end)).some(a => a === '--json' || a === '--json=true');
-    const out = renderCliNotices(rendered, { json: false, tty: isInteractive(), stdoutIsData: json });
+    const tty = opts.tty ?? isHumanTerminal({ streamIsTTY: (json ? process.stderr.isTTY : process.stdout.isTTY) === true });
+    const out = renderCliNotices(rendered, { json: false, tty, stdoutIsData: json });
     if (out.stdout) process.stdout.write(out.stdout);
     if (out.stderr) process.stderr.write(out.stderr);
   } catch { /* coaching never breaks a command */ }

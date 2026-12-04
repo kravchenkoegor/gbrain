@@ -70,7 +70,7 @@ brain host sets it, and the host needs gbrain v0.60.188.0 or later, because
 
 Keyless retrieval takes the keyword-only path before expansion; configured
 embedding and expansion providers are prerequisites. Image-only retrieval also
-skips expansion. Check response metadata `expansion_applied` for actual
+skips expansion. Check response metadata `expansion_applied` (pass `include_meta: true` over remote MCP) for actual
 variant use, not just the requested setting. A configured cloud expander
 receives the query; its model's input/output charges are separate from
 downstream reading costs.
@@ -181,8 +181,10 @@ Several of the knobs deserve a sentence:
   integer milliseconds, default 3000, range 500 to 30000; for example
   `gbrain config set search.cjk_keyword_deadline_ms 5000`) is the total time
   budget of hybrid search's CJK keyword arm, split between full scoring and
-  one capped retry (see [multi-language FTS](multi-language-fts.md)). A cut
-  arm reports `keyword_candidates_incomplete`; another value is refused
+  one capped retry (see [multi-language FTS](multi-language-fts.md)), and of
+  keyword-only CJK search under `search.mcp_keyword_only` (`--match keyword`
+  stays under `keyword_statement_timeout_ms` and returns no rows when cut). Either
+  cut reports `keyword_candidates_incomplete` instead of an error; another value is refused
   with exit 2.
 - **`keyword_statement_timeout_ms`** (Postgres only; config key
   `search.keyword_statement_timeout_ms`, integer milliseconds, default 8000,
@@ -246,7 +248,7 @@ more provider calls. Downstream prompt caching in the agent loop is independent.
 Mismatched pairings waste capacity in both directions — a tokenmax payload overwhelms a cheap model,
 a conservative payload starves an expensive one. The full methodology and
 realistic-scale walkthrough live in
-[`docs/eval/SEARCH_MODE_METHODOLOGY.md`](../eval/SEARCH_MODE_METHODOLOGY.md).
+[`internal/docs/eval/SEARCH_MODE_METHODOLOGY.md`](../../internal/docs/eval/SEARCH_MODE_METHODOLOGY.md).
 
 ### CLI surfaces
 

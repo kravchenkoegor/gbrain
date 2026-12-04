@@ -13,6 +13,9 @@
       "anomalies": [
         "./commands/anomalies.ts"
       ],
+      "apple-contacts": [
+        "./commands/apple-contacts.ts"
+      ],
       "autopilot": [
         "./commands/autopilot.ts"
       ],
@@ -30,6 +33,9 @@
       ],
       "calibration": [
         "./commands/calibration.ts"
+      ],
+      "claims": [
+        "./commands/claims.ts"
       ],
       "code-callees": [
         "./commands/code-callees.ts"
@@ -54,6 +60,9 @@
       ],
       "core": [
         "./commands/core.ts"
+      ],
+      "correct": [
+        "./commands/correct.ts"
       ],
       "dedupe": [
         "./commands/dedupe.ts"
@@ -106,6 +115,13 @@
       "guests": [
         "./commands/guests.ts"
       ],
+      "household": [
+        "./commands/household.ts"
+      ],
+      "identity": [
+        "./commands/identity.ts",
+        "./core/cli-options.ts"
+      ],
       "import": [
         "./commands/import.ts",
         "./core/agent-output.ts",
@@ -114,6 +130,9 @@
       ],
       "jobs": [
         "./commands/jobs.ts"
+      ],
+      "ledger": [
+        "./commands/ledger.ts"
       ],
       "loops": [
         "./commands/loops.ts"
@@ -144,14 +163,29 @@
       "onboard": [
         "./commands/onboard.ts"
       ],
+      "onboarding": [
+        "./commands/onboarding.ts"
+      ],
       "orphans": [
         "./commands/orphans.ts"
       ],
       "pages": [
         "./commands/pages.ts"
       ],
+      "people": [
+        "./commands/people.ts"
+      ],
+      "policy": [
+        "./commands/policy.ts"
+      ],
       "pricing": [
         "./commands/pricing.ts"
+      ],
+      "profile": [
+        "./commands/profile.ts"
+      ],
+      "propose": [
+        "./commands/propose.ts"
       ],
       "quarantine": [
         "./commands/trust.ts",
@@ -195,6 +229,9 @@
       ],
       "retrieval-upgrade": [
         "./commands/migrate-embeddings.ts"
+      ],
+      "rules": [
+        "./commands/rules.ts"
       ],
       "salience": [
         "./commands/salience.ts"
@@ -240,8 +277,8 @@
         "./core/trust/label-lowerings.ts",
         "./core/trust/backfill.ts"
       ],
-      "waiting": [
-        "./commands/loops.ts"
+      "value": [
+        "./commands/value.ts"
       ],
       "wakeshift": [
         "./commands/wakeshift.ts"

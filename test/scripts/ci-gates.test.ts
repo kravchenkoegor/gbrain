@@ -85,8 +85,9 @@ describe('CI execution evidence', () => {
     expect(job.if).toBe(mac.jobs['macos-26'].if);
     const tsc = job.steps.find(step => step.run === 'bash scripts/ci-typecheck.sh bun run typecheck')! as Job['steps'][number] & { id?: string };
     expect(tsc.id).toBe('tsc');
-    expect(tsc['timeout-minutes']).toBe(30);
-    expect(tsc.env?.GBRAIN_TYPECHECK_ATTEMPT_SECONDS).toBe('900');
+    expect(tsc['timeout-minutes']).toBe(13);
+    expect(tsc.env?.GBRAIN_TYPECHECK_ATTEMPT_SECONDS).toBe('750');
+    expect((job as Job & { 'timeout-minutes'?: number })['timeout-minutes']).toBe(15);
     const restore = job.steps.find(step => step.uses?.startsWith('actions/cache/restore@') && step.with?.path === 'node_modules/.cache/gbrain-typecheck.tsbuildinfo')!;
     expect(restore.with!.key).toBe(unit.jobs.typecheck.steps.find(step => step.uses?.startsWith('actions/cache/restore@') && step.with?.path === restore.with!.path)!.with!.key);
     const save = job.steps.find(step => step.uses?.startsWith('actions/cache/save@'))!;
@@ -117,7 +118,7 @@ describe('CI execution evidence', () => {
   test('E2E aggregate gates nightly full-corpus execution and allows its skip on other events', () => {
     expect(e2e.jobs['e2e-status'].if).toBe("${{ needs.prepare-e2e.outputs.reuse != 'true' && always() }}");
     const needs = e2e.jobs['e2e-status'].needs as string[];
-    const nightly = ['coverage-full-unit', 'coverage-full-serial', 'coverage-full-slow', 'coverage-full-e2e'];
+    const nightly = ['coverage-full-unit', 'coverage-full-serial', 'coverage-full-slow', 'coverage-full-e2e', 'openclaw-skill-resolver'];
     expect(needs).toEqual(['jsonb-parity', 'tier1', 'tier1-graduation', 'tier1-backend-matrix', 'postgres15-compat', 'tier2', 'prepare-e2e', 'selected-e2e', ...nightly]);
     for (const event of ['pull_request', 'push', 'workflow_dispatch']) {
       expect(aggregate(e2e, 'e2e-status', event, Object.fromEntries(nightly.map(job => [job, 'skipped'])))).toBe(0);

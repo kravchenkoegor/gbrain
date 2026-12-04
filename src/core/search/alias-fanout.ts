@@ -27,6 +27,7 @@
 import type { BrainEngine } from '../engine.ts';
 import type { SearchOpts, SearchResult } from '../types.ts';
 import { normalizeAlias } from './alias-normalize.ts';
+import { rederiveHiddenSql } from '../eligibility/sql.ts';
 import { ALIAS_ORIGIN_RANK, titleName, type AliasOrigin } from '../mentions/aliases.ts';
 import { readIdentitySiblings } from '../mentions/siblings.ts';
 import { linkableTypesFor, loadSourcePack, readMentionPolicy } from '../mentions/policy.ts';
@@ -109,14 +110,13 @@ export async function resolveQueryEntities(engine: BrainEngine, query: string, s
     return engine.executeRaw<{ slug: string; source_id: string; t: string }>(
       `SELECT slug, source_id, lower(title) AS t FROM pages
         WHERE lower(title) = ANY($1::text[]) AND source_id = ANY($2::text[]) AND type = ANY($3::text[]) AND deleted_at IS NULL
+        AND ${rederiveHiddenSql('pages', 'pages')}
         ${scope.excludePrivate ? `AND ${privatePagesFilterForCaller('pages')}` : ''}`, [norms, sources, types]).catch(() => []);
   })();
   const [aliasHits, titleRows, caseRows] = await Promise.all([
     engine.resolveAliases(norms, scope).catch(() => new Map<string, Array<{ slug: string; source_id: string }>>()),
     titleRead,
-    engine.executeRaw<{ slug: string; alias_norm: string; alias_text: string | null }>(
-      `SELECT slug, alias_norm, alias_text FROM page_aliases WHERE alias_norm = ANY($1::text[]) AND case_sensitive AND source_id = ANY($2::text[])`,
-      [norms, sources]).catch(() => []),
+    engine.resolveCaseSensitiveAliases(norms, sources).catch(() => []),
   ]);
   const covered = new Set<number>();
   for (const g of grams) {
@@ -143,8 +143,7 @@ export async function resolveQueryEntities(engine: BrainEngine, query: string, s
 }
 
 async function titleOf(engine: BrainEngine, ref: { slug: string; source_id: string }): Promise<string | null> {
-  const [row] = await engine.executeRaw<{ title: string | null }>('SELECT title FROM pages WHERE source_id = $1 AND slug = $2', [ref.source_id, ref.slug]).catch(() => []);
-  return row?.title ?? null;
+  return engine.readPageTitle(ref.source_id, ref.slug).catch(() => null);
 }
 
 /** The names to fan out over: every alias of `pages` and their identity siblings, ordered by origin then length. */
@@ -157,9 +156,7 @@ async function namesOf(engine: BrainEngine, pages: Array<{ slug: string; source_
     for (const s of sib.pages) all.set(`${p.source_id}\0${s.slug}`, { slug: s.slug, source_id: p.source_id, title: s.title });
   }
   const refs = [...all.values()];
-  const rows = await engine.executeRaw<{ slug: string; source_id: string; alias_norm: string; alias_text: string | null; origin: string | null }>(
-    `SELECT slug, source_id, alias_norm, alias_text, origin FROM page_aliases
-      WHERE source_id = ANY($1::text[]) AND slug = ANY($2::text[])`, [[...new Set(refs.map(r => r.source_id))], refs.map(r => r.slug)]).catch(() => []);
+  const rows = await engine.readPageAliasRows([...new Set(refs.map(r => r.source_id))], refs.map(r => r.slug)).catch(() => []);
   const names = new Map<string, { alias: string; page: string; origin: string; rank: number }>();
   const add = (alias: string, page: string, origin: string) => {
     const norm = normalizeAlias(alias);

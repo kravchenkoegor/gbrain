@@ -56,6 +56,8 @@ export interface PassConverged {
    * any an earlier stamp carried that has not committed). Until each effect commits the source is not idle; absent: none.
    */
   writeback?: string[];
+  /** LC-1: committed-mode paths a delete's uncommitted removal settled, with their disk stat; null overflowed (no idle). Absent: none. */
+  removal_pending?: Array<{ path: string; stat: string }> | null;
   parser_fp: string;
   pack: string | null;
   selection_fp: string;
@@ -91,6 +93,11 @@ export interface ManagedSyncPassValue {
     legacy_markers_at?: string;
     /** #6712 PR 4b (design §2.6): the set hash of a withheld mass delete; with the env valve set the next tick runs a full round to apply it. */
     deletes_withheld?: string | null;
+    /**
+     * GST-3534: the pass stamped `commit`, older than the HEAD it saw (`head_seen`), because other writers kept committing. Written and
+     * cleared only by a checkpoint: the next pass reads in full, never idle, and a stamp of the HEAD a pass read clears it.
+     */
+    stamped_behind?: { commit: string; head_seen: string };
     /**
      * #6694 on the pass: the slug-root mode a subdirectory source's pass admitted pages under before a stamp published it. Later
      * passes read under it, so a pin changed meanwhile is refused `slug_root_mode_mismatch` at the stamp instead of importing the
@@ -129,6 +136,8 @@ export interface ManagedSyncPassValue {
      * step ends; status names it for a pass that stopped there.
      */
     step?: { name: 'level_read' | 'drift_history'; at: string; done?: number; total?: number };
+    /** GST-3534: the commits the pass's rounds read, and how many rounds read `I⋈P` whole or patched the previous read. */
+    levels?: { heads: number; whole: number; patched: number };
   };
 }
 
@@ -235,5 +244,5 @@ export function passHealth(row: PassRow, opts: { head?: string | null; now?: num
     : null;
   const ended = t.outcome === 'synced' || t.outcome === 'up_to_date';
   return { unhealthy: reason !== null, reason, remaining: ended ? 0 : t.remaining,
-    nothing_pending: ended && !!o.converged && (opts.head == null || o.converged.target === opts.head), last_progress_at: row.updated_at };
+    nothing_pending: ended && !!o.converged && !o.stamped_behind && (opts.head == null || o.converged.target === opts.head), last_progress_at: row.updated_at };
 }

@@ -34,7 +34,7 @@ import type { BrainEngine } from '../engine.ts';
 import type { TrustTier } from '../trust/tier.ts';
 import { quarantineFilterFragment } from '../quarantine.ts';
 import { privatePagesFilterForCaller } from './private-visibility.ts';
-import { pageEligibleSql } from '../eligibility/sql.ts';
+import { pageEligibleSql, rederiveHiddenSql } from '../eligibility/sql.ts';
 import { buildHardExcludeClause } from './sql-ranking.ts';
 import { escapeLikePattern } from './sql-ranking.ts';
 import { isStatementTimeoutError } from '../retry-matcher.ts';
@@ -59,6 +59,8 @@ export interface ExactScanOpts {
   sourceIds?: string[];
   types?: string[];
   slugPrefix?: string;
+  /** More prefixes searched with `slugPrefix` (one name stored under another spelling). */
+  slugPrefixAlso?: string[];
   excludeSlugPrefixes: string[];
   excludePrivate: boolean;
   remote: boolean;
@@ -126,6 +128,7 @@ export function buildExactBatchStatement(opts: ExactScanOpts, after: number, bat
   const pageFilters: string[] = [
     'p.id > ' + afterP + '::int',
     'p.deleted_at IS NULL',
+    rederiveHiddenSql('pages', 'p'),
     'NOT s.archived',
     quarantineFilterFragment('p'),
     "NOT (COALESCE(p.frontmatter, '{}'::jsonb) ? 'pinned_question')",
@@ -133,7 +136,8 @@ export function buildExactBatchStatement(opts: ExactScanOpts, after: number, bat
   if (opts.sourceIds?.length) pageFilters.push('p.source_id = ANY(' + add(opts.sourceIds) + '::text[])');
   else if (opts.sourceId) pageFilters.push('p.source_id = ' + add(opts.sourceId));
   if (opts.types?.length) pageFilters.push('p.type = ANY(' + add(opts.types) + '::text[])');
-  if (opts.slugPrefix) pageFilters.push('p.slug LIKE ' + add(escapeLikePattern(opts.slugPrefix) + '%') + " ESCAPE '\\'");
+  if (opts.slugPrefix && opts.slugPrefixAlso?.length) pageFilters.push('p.slug LIKE ANY(' + add([opts.slugPrefix, ...opts.slugPrefixAlso].map(prefix => escapeLikePattern(prefix) + '%')) + '::text[])');
+  else if (opts.slugPrefix) pageFilters.push('p.slug LIKE ' + add(escapeLikePattern(opts.slugPrefix) + '%') + " ESCAPE '\\'");
   if (opts.excludePrivate) pageFilters.push(privatePagesFilterForCaller('p'));
   if (opts.minTrust) pageFilters.push(pageEligibleSql('p', { floor: opts.minTrust }));
   const hardExclude = buildHardExcludeClause('p.slug', opts.excludeSlugPrefixes);
@@ -190,7 +194,7 @@ export async function runExactScan(engine: Pick<BrainEngine, 'executeRaw'>, opts
       if (Date.now() >= opts.deadlineMs) { reason = 'deadline'; break; }
       if (batch > 1) { batch = Math.max(1, Math.floor(batch / 2)); continue; }
       const [next] = await engine.executeRaw<{ id: number; slug: string; source_id: string }>(
-        'SELECT id, slug, source_id FROM pages WHERE id > $1::int AND deleted_at IS NULL ORDER BY id LIMIT 1', [after]);
+        `SELECT id, slug, source_id FROM pages WHERE id > $1::int AND deleted_at IS NULL AND ${rederiveHiddenSql('pages', 'pages')} ORDER BY id LIMIT 1`, [after]);
       if (!next) { done = true; break; }
       gaps.push({ page_id: Number(next.id), slug: next.slug, source_id: next.source_id, reason: 'scan_timeout' });
       after = Number(next.id);

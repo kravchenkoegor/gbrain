@@ -14,8 +14,10 @@
  * origin, and when the origin lookup itself fails it soft-deletes and keeps any park (purge_held derived_origin_unchecked). Every expiry (carryPrivateBeforePurge, from purgeDeletedPagesCoordinated) labels the dependents of each expired
  * private origin and parks the ones it could not (persistence/derived-origin-hold.ts), so no purge removes them.
  */
+import { normalizeSlug } from '../utils.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import type { BrainEngine } from '../engine.ts';
+import { assertPurgeAge } from '../engine-errors.ts';
 import type { OperationContext } from '../ops/contract.ts';
 import { serializePageToMarkdown } from '../markdown.ts';
 import { isSegmentedPage } from '../page-body/page-shape.ts';
@@ -141,32 +143,34 @@ function derivedRequestId(requestId: string): string {
 export async function deletePageCarryingPrivate(ctx: OperationContext, p: Record<string, unknown>, sourceId: string): Promise<Record<string, unknown>> {
   const { submitPageMutation } = await import('../persistence/page-mutations.ts');
   const { finishPagePurge } = await import('../persistence/page-purge.ts');
+  const { rethrowNamingRevisionSource } = await import('../ops/put-page-revision-source.ts');
+  const submitDelete = (params: Record<string, unknown>) => submitPageMutation(ctx, { operation: 'delete_page', params }).catch(err => rethrowNamingRevisionSource(ctx, sourceId, params, err));
   p.request_id ??= randomUUID();
   const batch = `derived-origin-carry:${String(p.request_id)}`;
-  const slug = typeof p.slug === 'string' ? p.slug.toLowerCase() : null;
+  const slug = typeof p.slug === 'string' ? normalizeSlug(p.slug) : null;
   if (p.purge !== true) {
     const origin = slug ? await originOf(ctx.engine, sourceId, slug).catch(() => null) : null;
-    const result = await submitPageMutation(ctx, { operation: 'delete_page', params: p });
+    const result = await submitDelete(p);
     if (origin && (await originOf(ctx.engine, sourceId, origin.slug).catch(() => null))?.deleted) await carryPrivate(ctx.engine, [origin], batch).catch(() => undefined);
     return finishPagePurge(ctx, result);
   }
   let origin: (Origin & { deleted: boolean }) | null;
   try { origin = slug ? await originOf(ctx.engine, sourceId, slug) : null; }
   catch {
-    const held = await submitPageMutation(ctx, { operation: 'delete_page', params: { ...p, purge: false, request_id: derivedRequestId(String(p.request_id)) } });
+    const held = await submitDelete({ ...p, purge: false, request_id: derivedRequestId(String(p.request_id)) });
     return { ...held, purge_held: originUncheckedHold(sourceId, slug ?? String(p.slug), String(p.request_id)) };
   }
   const block = origin ? (await carryPrivate(ctx.engine, [origin], batch)).get(origin.id) : undefined;
   if (!origin || !block) {
     if (origin) await clearDerivedOriginParks(ctx.engine, [origin.id]);
     await faultPoint('purge:after_carry', { sourceId, slug: origin?.slug });
-    const result = await finishPagePurge(ctx, await submitPageMutation(ctx, { operation: 'delete_page', params: p }));
+    const result = await finishPagePurge(ctx, await submitDelete(p));
     if (origin && result.status === 'purged') await clearDerivedOriginParks(ctx.engine, [origin.id]);
     return result;
   }
   await parkDerivedOrigin(ctx.engine, { ...parked(origin, block), held_request_id: String(p.request_id) });
   const result = origin.deleted ? { status: 'held', slug: origin.slug, source_id: sourceId, request_id: p.request_id }
-    : await submitPageMutation(ctx, { operation: 'delete_page', params: { ...p, purge: false, request_id: derivedRequestId(String(p.request_id)) } });
+    : await submitDelete({ ...p, purge: false, request_id: derivedRequestId(String(p.request_id)) });
   await recordOwedPurge(ctx.engine, origin.id, String(p.request_id));
   return { ...result, purge_held: { code: DERIVED_ORIGIN_PARKED_CODE,
     message: `Not purged: ${block.slug ?? 'a page derived from it'} is private only through ${origin.slug} and could not be labelled private (${block.code ?? 'error'}: ${block.reason}). `
@@ -194,6 +198,7 @@ async function expiringOrigins(engine: BrainEngine, olderThanHours: number): Pro
  * applies: the caller clears those after its purge, so an origin parked when the purge was previewed stays this run.
  */
 export async function carryPrivateBeforePurge(engine: BrainEngine, olderThanHours: number): Promise<{ parks: DerivedOriginPark[]; unparked: Origin[] }> {
+  assertPurgeAge(olderThanHours);
   await pruneDerivedOriginParks(engine);
   const parks: DerivedOriginPark[] = [];
   const batch = `derived-origin-carry:purge-${randomUUID()}`;
@@ -219,6 +224,7 @@ export interface CarryForecast { release: Origin[]; hold: Origin[] }
  * origin not parked but blocked is held. A failed read holds every origin, as a failed carry parks every origin.
  */
 export async function forecastCarry(engine: BrainEngine, olderThanHours: number): Promise<CarryForecast> {
+  assertPurgeAge(olderThanHours);
   const parks = new Set((await readDerivedOriginParks(engine)).map(park => park.page_id));
   return withoutCallerAccess(async () => {
     let origins: Origin[] = [];

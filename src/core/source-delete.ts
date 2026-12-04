@@ -1,6 +1,8 @@
 import type { BrainEngine } from './engine.ts';
 import { opError } from './ops/contract.ts';
 import { readFix } from './ops/op-fix.ts';
+import { scrubCapturedSource } from './persistence/capture-scrub.ts';
+import { rehomeNeedsRederiveSql } from './facts/purge-schema.ts';
 
 /**
  * An archived source is purge-eligible only when both archive timestamps are real
@@ -40,7 +42,9 @@ const PAGES_CASCADE_SQL = `EXISTS (
  * gone, unless a source with this id exists again by then: a replacement
  * created between the two statements keeps its rows. A source that still has
  * pages is deleted only when the pages cascade (#7072), in the same statement;
- * otherwise nothing is deleted and `source_pages_remain` is thrown. Returns whether a row
+ * otherwise nothing is deleted and `source_pages_remain` is thrown. #10924: the statement first moves a
+ * `needs_rederive` mark filed under this source for a row another source owns to that source
+ * (rehomeNeedsRederiveSql), so the delete's cascade never removes another source's mark. Returns whether a row
  * was deleted.
  */
 export async function deleteSourceRow(
@@ -52,7 +56,8 @@ export async function deleteSourceRow(
     ? `AND ${EXPIRED_ARCHIVE_SQL}`
     : '';
   const rows = await engine.executeRaw<{ id: string | null; stranded: number }>(
-    `WITH stranded AS (SELECT count(*)::int AS n FROM pages WHERE source_id = $1 AND NOT ${PAGES_CASCADE_SQL}),
+    `WITH rehomed AS (${rehomeNeedsRederiveSql('$1')}),
+       stranded AS (SELECT count(*)::int AS n FROM pages WHERE source_id = $1 AND NOT ${PAGES_CASCADE_SQL}),
        gone AS (DELETE FROM sources WHERE id = $1 ${expired} AND (SELECT n FROM stranded) = 0 RETURNING id, incarnation),
        unbound AS (DELETE FROM persistence_source_bindings b USING gone
                     WHERE b.source_id = gone.id AND b.source_incarnation = gone.incarnation),
@@ -66,6 +71,7 @@ export async function deleteSourceRow(
   const stranded = rows.find(row => row.id === null);
   if (stranded) throw sourcePagesRemain(id, Number(stranded.stranded));
   if (!rows.length) return false;
+  await scrubCapturedSource(engine, id); // the cascade's capture images hold the pages' bodies (shadow write capture)
   await engine.executeRaw(`WITH ${removedSourceScrubCtes('NOT EXISTS (SELECT 1 FROM sources WHERE id = $1)')} SELECT 1`, [id]);
   return true;
 }

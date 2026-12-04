@@ -96,13 +96,13 @@ trips and does not use bulk groups.
 unchanged file, or a delete of a page that is already deleted) and advanced
 the cursor without a request. The ETA covers indexing only; embeddings and
 extraction queued by the run drain afterwards. Measured throughput by database
-distance is in [`docs/eval/managed-sync-catchup.md`](../eval/managed-sync-catchup.md).
+distance is in [`internal/docs/eval/managed-sync-catchup.md`](../../internal/docs/eval/managed-sync-catchup.md).
 
 The run ends in exactly one outcome:
 
 | Outcome | Exit | Meaning | What to do |
 | --- | --- | --- | --- |
-| `synced` | 0 | The pass converged and stamped (a company-brain source: the cursor reached its target). A pass at a selection other than the configured one adds `selection_scoped` and does not advance `last_commit`; a pass that held files a person must decide adds `held_needs_human` (their count in `held_needs_human`). | Nothing; held files wait on a person (`gbrain sync status --source <id>`). |
+| `synced` | 0 | The pass converged and stamped (a company-brain source: the cursor reached its target). When another writer kept committing, the pass may stamp the newest commit it fully settled instead of `HEAD`; `gbrain sync status` then reads `pass_unfinished` with `convergence.stamped_behind` until the next sync imports the rest. A pass at a selection other than the configured one adds `selection_scoped` and does not advance `last_commit`; a pass that held files a person must decide adds `held_needs_human` (their count in `held_needs_human`). | Nothing; held files wait on a person (`gbrain sync status --source <id>`). |
 | `resumable` | 0 | A deadline, `--timeout` or Ctrl-C stopped it; accepted writes are intact. | Rerun `next.command`; safe in a loop. |
 | `resumable` / `terminated` | 143 (129 for SIGHUP) | A SIGTERM or SIGHUP (an outer `timeout`, a supervisor stop, a closed terminal) reached `gbrain sync` during a managed pass, which recorded its stop first; accepted writes are intact. A second signal, or a run still saving the pass 3 s after the handler starts, exits as before and leaves the pass open (`gbrain sync status` reads `pass_interrupted`); a run that saved the pass but is still printing its result then exits without it, and the pass reads `pass_terminated`; on PGLite the handler can start tens of seconds after the signal, so a supervisor that kills the process sooner leaves the pass open the same way. | Rerun `next.command`; either way the plain sync resumes it. |
 | `resumable` / `not_converged` | 0 | The pass used its four rounds while another writer kept changing the level; everything it admitted stands. | Rerun `next.command`. After three in a row `next` is a report (`gbrain doctor --json`), not another sync. |
@@ -141,10 +141,12 @@ Timing knobs the drain uses:
 
 A long-running process (the serve, `gbrain sync --watch`) keeps the tree
 listing of the commit its last pass read and lists only what changed since
-(`git diff-tree`), still judging every path. It also keeps its last synced
-pass's pages-and-import-records read (`I⋈P`) and re-reads in its own
-snapshot only rows changed since. Any doubt reads whole: a new
-process, another source, a failed or unsynced pass, a read older than 10
+(`git diff-tree`), still judging every path. It also keeps its last
+pass's pages-and-import-records read (`I⋈P`), when that pass synced or stopped
+resumable, and re-reads in its own snapshot only rows changed since; a round
+whose `HEAD` moved since the pass's previous round patches that round's read
+the same way. Any doubt reads whole: a new
+process, another source, a failed pass, a read older than 10
 minutes, a change over a quarter of the tree or source (and over 2,000), counts
 that do not add up, a wide transaction-id span, pathspec characters in scope,
 or any error. Holds, markers, open work and the Git level are read every round.
@@ -198,8 +200,16 @@ therefore prefers one full consumer per host:
   submits writes and waits on their receipts, claims nothing, writes no row) and
   promotes itself to a full consumer when that owner's row lapses (60 s without
   renewal), reads wedged (`restart_required`, or a root barrier older than the
-  ceiling), stops being full or disappears. A consumer promoted this way drains
-  back to waiter-only once the owner has been live and healthy for three ticks.
+  ceiling) or stops being full. An owner that stops cleanly deletes its row,
+  which usually means a restart, so the waiter keeps deferring for 30 s
+  (`reason=owner_restarting`), adopts a successor that registers in that time
+  with no promotion (`reason=owner_replaced`), and promotes only if none does.
+  A consumer promoted this way drains back to waiter-only once the owner has been
+  live and healthy for three ticks. While the operator's autopilot pause
+  (`gbrain autopilot pause`) is on, autopilot and the jobs worker never promote,
+  and one that starts while no consumer is live, or whose probe the database
+  cannot answer, waits instead of consuming: they
+  log `reason=held_by_pause` once and claim nothing until the pause clears.
 - Short-lived foreground commands (`put`, `import`, `dream`, `cycle`,
   `sources`, `cli`) keep their own consumer for the life of their write, because
   the owner's wake is in-process only and a waiter-only `gbrain put` would often
@@ -270,66 +280,41 @@ entirely. Verify by running `gbrain sync` and checking that the page count in
 
 ### The Primitives
 
-Always chain sync + embed:
+Register your repo once with `gbrain sources add <id> --path ~/brain`, then chain sync + embed:
 
 ```bash
-gbrain sync --repo /path/to/brain && gbrain embed --stale
+gbrain sync --source <id> && gbrain embed --stale
 ```
 
-- `gbrain sync --repo <path>` -- one-shot incremental sync. Detects changes via
-  `git diff`, imports only what changed. **Commit-driven:** it imports
-  *committed* changes; uncommitted edits and untracked files are counted and
-  reported as drift, not silently ignored (see Tricky Spot 7). For small
-  changesets (<= 100 files), embeddings are generated inline during import —
-  unless the inline cost gate intervenes: when the estimated embedding spend
-  crosses the configured floor in a non-interactive session (cron, `--json`),
-  sync auto-defers embeds to a capped `embed-backfill` job instead of spending
-  silently. Either way the chunks get embedded; a deferred run just finishes
-  asynchronously. See [spend controls](../operations/spend-controls.md).
-- `gbrain embed --stale` -- backfill embeddings for any chunks that don't have
-  them. Safety net for large syncs (>100 files) or prior `--no-embed` runs.
-  On a keyless brain (installed with `--no-embedding`), a bare stale embed
-  refuses cleanly — exit 0 with a stderr note — so this chain is safe to
-  schedule on keyless installs; keyword search keeps working. Explicit embed
-  requests (a slug, `--slugs`, `--all`) still exit 1 on a keyless brain.
-- `gbrain sync --watch --repo <path>` -- foreground polling loop, every 60s
-  (configurable with `--interval N`). Embeds inline for small changesets. Exits
-  after 5 consecutive failures, so run under a process manager or pair with a
-  cron fallback.
+- `gbrain sync --source <id>` (or `--repo <path>` for a registered source) --
+  one-shot incremental sync via `git diff`. **Commit-driven:** it imports
+  *committed* changes and reports uncommitted edits as drift (see Tricky Spot 7).
+  Changesets <= 100 files embed inline unless the non-interactive cost gate
+  auto-defers them to a capped `embed-backfill` job; see [spend controls](../operations/spend-controls.md).
+- `gbrain embed --stale` -- backfills unembedded chunks after large or `--no-embed`
+  syncs. Keyless installs (`--no-embedding`) exit 0 with a stderr note so the
+  chain stays safe in cron; explicit embed targets still exit 1 keyless.
+- `gbrain sync --watch --source <id>` -- foreground polling loop (every 60s,
+  `--interval N`). Exits after 5 consecutive failures; run under a supervisor or
+  pair with cron.
 
 ### Approach 1: Cron Job (recommended)
 
-Run every 5-30 minutes. Works with any cron scheduler.
+Run every 5-30 minutes: `gbrain sync --source <id> && gbrain embed --stale`.
 
-```bash
-gbrain sync --repo /data/brain && gbrain embed --stale
-```
-
-**OpenClaw:**
-```
-Name: gbrain-auto-sync
-Schedule: */15 * * * *
-Prompt: "Run: gbrain sync --repo /data/brain && gbrain embed --stale
-  Log the result. If sync errors mention an unreachable host or timeout,
-  the direct connection isn't reachable over IPv4 (set
-  GBRAIN_DIRECT_DATABASE_URL to the Session pooler, or enable the IPv4 add-on)."
-```
+**OpenClaw:** schedule `*/15 * * * *` with `gbrain sync --source <id> && gbrain embed --stale`;
+if sync reports an unreachable host or timeout, set `GBRAIN_DIRECT_DATABASE_URL` to the
+Session pooler (or enable the IPv4 add-on).
 
 **Hermes:**
 ```
-/cron add "*/15 * * * *" "Run gbrain sync --repo /data/brain &&
-  gbrain embed --stale. Log the result." --name "gbrain-auto-sync"
+/cron add "*/15 * * * *" "Run gbrain sync --source <id> && gbrain embed --stale. Log the result." --name "gbrain-auto-sync"
 ```
 
 ### Approach 2: Long-Lived Watcher
 
-For near-instant sync (60s polling). Run under a process manager that
-auto-restarts on exit. Pair with a cron fallback since `--watch` exits
-on repeated failures.
-
-```bash
-gbrain sync --watch --repo /data/brain
-```
+Run `gbrain sync --watch --source <id>` under a restarting supervisor and pair
+with cron (exits after 5 consecutive failures).
 
 ### Autopilot and the jobs worker
 
@@ -338,18 +323,19 @@ The autopilot daemon is HEAD-driven and an idle `gbrain jobs work` wakes on a qu
 
 ### Approach 3: Git Hook / Webhook
 
-Triggers sync on push events for instant sync (<5s).
-
-- **GitHub webhook:** Set up the webhook to call
-  `gbrain sync --repo /data/brain && gbrain embed --stale`.
-  Verify `X-Hub-Signature-256` against a shared secret.
-- **Git post-receive hook:** If the brain repo is on the same machine.
+- **GitHub webhook:** call `gbrain sync --source <id> && gbrain embed --stale` after
+  verifying `X-Hub-Signature-256`.
+- **Git post-receive hook:** run the same command when the repo is local.
 
 ### What Gets Synced
 
 Sync only indexes "syncable" markdown files. These are excluded by design:
 - Hidden paths (`.git/`, `.raw/`, etc.) and vendored/generated trees
   (`node_modules/`, `dist/`, `build/`, `venv/`)
+- Retired and staging underscore-prefixed paths under `atoms/` (`atoms/_culled/`,
+  `atoms/_merged/`, `atoms/_review/`, `atoms/_extraction-*`, and nested
+  `atoms/**/_*`); excluding them skips new imports without deleting already-indexed
+  pages or files on disk
 - Meta files: `README.md`, `index.md`, `schema.md`, `log.md`, `RESOLVER.md` at any depth
   (and `AGENTS.md`, `CLAUDE.md` at the source root), unless the file is a typed page (below)
 
@@ -368,7 +354,8 @@ tree once; it deletes or rewrites nothing else. A meta file whose frontmatter
 `slug: acme-example`, in `projects/acme-example/index.md`) stays skipped, since the slug conflicts with
 its path; remove the `slug:` line to make it a page (#7341).
 
-A dot-directory you deliberately keep content in (say `.decisions/`) can be
+A dot-directory you deliberately keep content in (say `.decisions/`) or a
+retired/staging path under `atoms/` (say `atoms/_culled/**`) can be
 waived back in with `--include-hidden '<glob>'` on `gbrain sync` — the glob
 names exactly which hidden paths to admit
 (`gbrain sync --include-hidden '.decisions/**'`); everything else hidden
@@ -378,8 +365,9 @@ waiver hold on every path — `sync --all`, autopilot, the dream cycle — persi
 it as the `sync.include_hidden` config key (same dialect as `sync.exclude`; a
 trailing `/` means the whole subtree). Unset admits nothing, and a per-call
 flag unions with the persisted list rather than replacing it. One remaining
-bound: neither form reaches a non-git directory's filesystem-walk import
-fallback (every git-tracked source, the normal case, is covered).
+bound: for dot-directories, neither form reaches a non-git directory's
+filesystem-walk import fallback (every git-tracked source, the normal case, is
+covered; retired `atoms/**/_*` paths honor `includeHidden` on both routes).
 
 **Say to your agent:** *"index my repo's .github folder on every sync"* — your
 agent runs `gbrain config set sync.include_hidden '.github/'`.
@@ -667,6 +655,27 @@ vars — incident-time escape hatches, not everyday knobs.
    consumer claims) is reported in `sync_blocked` as
    [`refresh_sync_timeout`](write-refusals.md#refresh_sync_timeout) and
    catches up on its next sync.
+   While it holds the refresh lock, a member's sync derives links only for the
+   pages that refresh imported. Once every lock is released, the same run spends
+   the rest of the sync's link budget (1,000 pages and 5 minutes, less what the
+   imports used) on the source's stale-link backlog. So an uncontended run drains
+   as much backlog as a plain `gbrain sync` does, but other refreshes of the
+   checkout no longer wait on it. Refreshes drain a source's backlog one at a time
+   per brain: a refresh that finds another refresh's drain of the same brain's
+   source running skips its own (a plain
+   `gbrain sync` derives its own share without that lock). `--json` lists each
+   member's drain in `link_backlog`: `outcome` is `drained` (with `pages`
+   derived and `remaining`), `skipped` or `failed` (with `message`). A failed
+   drain never fails the refresh, and `gbrain extract --stale --source-id <id>`
+   runs the backlog on demand (`--dry-run --json` reports its size as
+   `stale_pages`).
+   `--json` also reports where the run's time went. `phase_ms` holds whole
+   milliseconds for each phase the run reached: `fetch`, `precheck` (which
+   includes `fetch`), `drain` (waiting for queued writes), `merge` (the fence
+   and fast-forward), `sync` (the member imports), `tail` (their post-import
+   step) and `backlog` (the drain after the lock). `lock_held_ms` is how long
+   the run held the refresh lock, and is absent when the run never took it.
+   `GBRAIN_DEBUG=1` prints the same line on stderr.
    A refresh whose process died (a crash, a replaced container) does not
    wedge the checkout: the owner finishes what it can on its own, and the next
    `gbrain sources refresh <source-id>` on the owner host finishes the rest

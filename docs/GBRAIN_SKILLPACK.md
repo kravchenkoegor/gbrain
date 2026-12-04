@@ -113,7 +113,7 @@ data sources to populate it:
 
 | Guide | What It Covers |
 |-------|---------------|
-| [Cold Start](../skills/cold-start/SKILL.md) | Day-one bootstrapping: contacts, calendar, email, conversations, social, archives. Uses ClawVisor for safe credential handling — agents never hold raw API keys. |
+| [Cold Start](../skills/cold-start/SKILL.md) | Day-one bootstrapping: contacts, calendar, email, conversations, social, archives. Google data comes through gbrain's own connector (`gbrain google setup`), a Google Takeout export, or a credential gateway the host already has, so agents never hold raw OAuth tokens or API keys. |
 | [Ask User](../skills/ask-user/SKILL.md) | Choice-gate pattern for human input at decision points. Used by cold-start and other skills. |
 
 ---
@@ -142,6 +142,6 @@ Run `gbrain --help` for the full command reference.
 - [Infrastructure Layer](architecture/infra-layer.md) — Import pipeline, chunking, embedding, search
 - [Thin Harness, Fat Skills](ethos/THIN_HARNESS_FAT_SKILLS.md) — Architecture philosophy
 - [Markdown Skills as Recipes](ethos/MARKDOWN_SKILLS_AS_RECIPES.md) — Why markdown is code and your agent is a package manager
-- [Homebrew for Personal AI](designs/HOMEBREW_FOR_PERSONAL_AI.md) — The 10-star vision
+- [Homebrew for Personal AI](../internal/docs/designs/HOMEBREW_FOR_PERSONAL_AI.md) — The 10-star vision
 - [Recommended Schema](GBRAIN_RECOMMENDED_SCHEMA.md) — Directory structure for your brain repo
 - [Verification Runbook](GBRAIN_VERIFY.md) — End-to-end installation verification

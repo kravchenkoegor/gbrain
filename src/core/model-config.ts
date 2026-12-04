@@ -62,37 +62,38 @@ export interface ResolveModelOpts {
  *  cause `resolveRecipe()` to throw "unknown provider" and the queue rejects
  *  the submit. */
 export const DEFAULT_ALIASES: Record<string, string> = {
-  opus:   'anthropic:claude-opus-4-7',
-  sonnet: 'anthropic:claude-sonnet-4-6',
-  haiku:  'anthropic:claude-haiku-4-5-20251001',
+  opus:   'anthropic:claude-opus-5-5',
+  sonnet: 'anthropic:claude-sonnet-5-5',
+  haiku:  'anthropic:claude-haiku-5-5',
   // `gemini` repointed (#2507): `gemini-3-pro` only ever existed as a preview
   // id (`gemini-3-pro-preview`) and was shut down — it was never chat-listed
-  // in the google recipe nor priced. 2.5-flash is the recipe's chat models[0];
-  // there is NO GA pro-class Gemini chat target today, so the alias
-  // deliberately sits a capability class below the opus convention until
-  // Google ships a GA pro. Guarded by test/default-alias-liveness.test.ts.
-  gemini: 'google:gemini-2.5-flash',
+  // in the google recipe nor priced. Repointed again (#9776) when Google
+  // retired gemini-2.5-flash (2026-12-01) and named 3.5-flash-lite its
+  // replacement; 3.5-flash-lite is the recipe's chat models[0]. The alias
+  // deliberately sits a capability class below the opus convention.
+  // Guarded by test/default-alias-liveness.test.ts.
+  gemini: 'google:gemini-3.5-flash-lite',
   // `gpt` resolves DYNAMICALLY in resolveAlias (account-discovered OpenAI
   // flagship, recipe-ranked static floor) — this entry keeps the alias
   // enumerable but the value here is only the documentation floor; a pinned
   // id would 404 within months (the previous 'openai:gpt-5' already did).
-  gpt:    'openai:gpt-5.6',
+  gpt:    'openai:gpt-6.2-sol',
 };
 
 /**
  * Default model for each tier. Used as the hardcoded fallback when no
  * `models.tier.<tier>` config + no `models.default` is set. Subagent gets
  * Sonnet (Anthropic Messages API tool-loop shape required); reasoning gets
- * Sonnet (default workhorse); deep gets Opus 4.7 (expensive reasoning);
+ * Sonnet (default workhorse); deep gets Opus (expensive reasoning);
  * utility gets Haiku (fast classification).
  *
  * Users override via `gbrain config set models.tier.<tier> <model>`.
  */
 export const TIER_DEFAULTS: Record<ModelTier, string> = {
-  utility:   'anthropic:claude-haiku-4-5-20251001',
-  reasoning: 'anthropic:claude-sonnet-4-6',
-  deep:      'anthropic:claude-opus-4-7',
-  subagent:  'anthropic:claude-sonnet-4-6',
+  utility:   'anthropic:claude-haiku-5-5',
+  reasoning: 'anthropic:claude-sonnet-5-5',
+  deep:      'anthropic:claude-opus-5-5',
+  subagent:  'anthropic:claude-sonnet-5-5',
 };
 
 /**

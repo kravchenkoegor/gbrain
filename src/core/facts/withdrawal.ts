@@ -12,6 +12,7 @@ import { createPageVersion } from '../page-state/versions.ts';
 import { validateSlug } from '../utils.ts';
 import { factWithdrawalSubjectSql, onOwnedMemoryPageSql } from '../access/member-facts.ts';
 import { ownedMemorySubjectSql, unbackedEntitySql } from './withdrawal-schema.ts';
+import { dropWithdrawnLabels } from '../people/purge.ts';
 
 export interface WithdrawalCommit {
   withdrawn: boolean;
@@ -142,6 +143,7 @@ export async function recordFactWithdrawal(
         WHERE source_id=$1 AND visibility=$2 AND gbrain_fact_fingerprint(fact)=gbrain_fact_fingerprint($3)
           AND ($4='*' OR entity_slug=$4 OR (${unbackedEntitySql('facts')} AND NOT ${ownedMemorySubjectSql('$4::text')}) OR ${pageScoped}) AND expired_at IS NULL RETURNING id`, [sourceId,row.visibility,row.fact,row.subject]);
       noteBelief({ kind: 'withdrawn', factIds: expired.map(r => Number(r.id)) });
+      await dropWithdrawnLabels(tx, sourceId, expired.map(r => Number(r.id)));
       if (!inserted.length) return { withdrawn: false, pages: [] };
       // Overnight semantic review (decide review lane): queued with the ledger row so a late commit is never skipped.
       // Not queued when the caller opted out (`semantic_review: false`, also used by review-accepted withdrawals).
@@ -275,9 +277,7 @@ export async function isFactWithdrawn(
 
 /** #5575: the claim matches a purge tombstone (the facts guard raises the same typed code on insert). */
 export async function isFactPurged(engine: BrainEngine, sourceId: string, visibility: string, claim: string, entitySlug: string | null): Promise<boolean> {
-  const rows = await engine.executeRaw(`SELECT 1 FROM fact_purges WHERE source_id=$1 AND visibility=$2 AND fact_hash=gbrain_fact_fingerprint($3)
-    AND (subject = '*' OR subject = $4::text) LIMIT 1`, [sourceId, visibility, claim, entitySlug]);
-  return rows.length > 0;
+  return engine.isFactPurged(sourceId, visibility, claim, entitySlug);
 }
 
 /** Writers check this before isFactWithdrawn so a purged claim refuses with typed purged_content, before any provider work. */

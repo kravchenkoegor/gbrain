@@ -43,6 +43,14 @@
       },
       {
         "category": "skill",
+        "name": "skill_save_hooks"
+      },
+      {
+        "category": "skill",
+        "name": "skill_follow_health"
+      },
+      {
+        "category": "skill",
         "name": "skillpack_update_incomplete"
       },
       {
@@ -255,6 +263,10 @@
       },
       {
         "category": "ops",
+        "name": "rust_engine_addon"
+      },
+      {
+        "category": "ops",
         "name": "ipc_socket_path"
       },
       {
@@ -463,6 +475,18 @@
       },
       {
         "category": "brain",
+        "name": "access_pages_read_by_nobody"
+      },
+      {
+        "category": "brain",
+        "name": "access_shared_source_unread"
+      },
+      {
+        "category": "brain",
+        "name": "access_disabled_member_credentials"
+      },
+      {
+        "category": "brain",
         "name": "attest_read_shared_scope"
       },
       {
@@ -508,6 +532,10 @@
       {
         "category": "meta",
         "name": "schema_function_bodies"
+      },
+      {
+        "category": "meta",
+        "name": "schema_pack_active"
       },
       {
         "category": "ops",
@@ -764,6 +792,10 @@
       {
         "category": "brain",
         "name": "loop_facts_drift"
+      },
+      {
+        "category": "brain",
+        "name": "people_promotions_pending"
       },
       {
         "category": "brain",
@@ -1035,7 +1067,31 @@
       },
       {
         "category": "brain",
+        "name": "learning_note"
+      },
+      {
+        "category": "brain",
+        "name": "first_session_suggestion"
+      },
+      {
+        "category": "brain",
         "name": "memory_proposals_pending"
+      },
+      {
+        "category": "brain",
+        "name": "policy_valid"
+      },
+      {
+        "category": "brain",
+        "name": "policy_served_mismatch"
+      },
+      {
+        "category": "brain",
+        "name": "policy_hook_missing"
+      },
+      {
+        "category": "brain",
+        "name": "rules_regression"
       },
       {
         "category": "brain",
@@ -1119,6 +1175,14 @@
       },
       {
         "category": "brain",
+        "name": "write_gate_hold_ambiguous"
+      },
+      {
+        "category": "brain",
+        "name": "write_gate_holds_stranded"
+      },
+      {
+        "category": "brain",
         "name": "core_memory"
       },
       {
@@ -1151,6 +1215,10 @@
       },
       {
         "category": "brain",
+        "name": "model_batches_stuck"
+      },
+      {
+        "category": "brain",
         "name": "conversation_detection_ambiguous"
       },
       {
@@ -1176,6 +1244,10 @@
       {
         "category": "brain",
         "name": "rename_identity_downgrades"
+      },
+      {
+        "category": "brain",
+        "name": "legacy_slug_spellings"
       },
       {
         "category": "brain",
@@ -1227,6 +1299,10 @@
       },
       {
         "category": "brain",
+        "name": "dedupe_auto_links"
+      },
+      {
+        "category": "brain",
         "name": "local_edit_adoptions"
       },
       {
@@ -1248,6 +1324,14 @@
       {
         "category": "brain",
         "name": "facts_undated_lines"
+      },
+      {
+        "category": "brain",
+        "name": "secret_store"
+      },
+      {
+        "category": "ops",
+        "name": "owner_identity"
       },
       {
         "category": "brain",

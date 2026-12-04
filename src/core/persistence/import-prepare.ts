@@ -2,6 +2,8 @@ import { closeSync, createReadStream, existsSync, lstatSync, openSync, readFileS
 import { createHash } from 'node:crypto';
 import { lstat } from 'node:fs/promises';
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { tagImportOriginUri } from '../duplicate-import-check.ts';
 import type { BrainEngine } from '../engine.ts';
 import type { GBrainConfig } from '../config.ts';
 import type { Page } from '../types.ts';
@@ -15,7 +17,7 @@ import { OperationError, opError } from '../ops/contract.ts';
 import { contentRefusalError, importSizeLimit, screenImportContent, type ContentRefusal } from '../import-screen.ts';
 import { fenceWhere } from '../fence-repair/refusal.ts';
 import { pageFencesNormalized } from '../fence-repair/report.ts';
-import { isWriteTargetContained } from '../path-confine.ts';
+import { isWriteTargetContained, realpathOrResolve } from '../path-confine.ts';
 import { assertPageRevision } from '../page-state/types.ts';
 import { sealImportedPage, sealPageTextProjection } from '../page-state/projections.ts';
 import { materializedSnapshot, sealSegmentedPage } from './segmented-apply.ts';
@@ -39,6 +41,8 @@ import type { Action } from '../agent-output.ts';
 import { bindOrigin } from './origin-guard.ts';
 import { segmentedOutcome } from './searchable.ts';
 import { isQuarantined } from '../quarantine.ts';
+import { assertPlainDirectoryFileInStep, recordPlainDirectoryAgreement } from './plain-directory-drift.ts';
+import { READERS_FIX_EFFECT } from './readers-request.ts';
 
 export type ImportPack = { page_types: ReadonlyArray<{ name: string; path_prefixes: ReadonlyArray<string>; aliases?: ReadonlyArray<string> }> };
 /** A Markdown file over the single-string ceiling, journaled by reference: the preparer streams and verifies it (Wave B). */
@@ -48,6 +52,8 @@ export interface ManagedImportIntent extends Record<string, unknown> {
   kind: 'managed_file_import'; slug: string; content?: string; body_ref?: ManagedImportBodyRef; sourcePath: string; path?: string;
   inputPath: string; inputHash: string; targetHash: string | null;
   ownerEpoch: string; expected_revision?: string; noEmbed: boolean; activePack?: ImportPack;
+  /** #8079: a plain-directory sync's import, which never replaces a page a database-only write made (plain-directory-drift.ts). */
+  plainDirectorySync?: true;
 }
 
 const reimportFix = (inputPath: string, sourceId: string): Action => ({
@@ -91,7 +97,9 @@ function managedImportRefusal(refusal: ContentRefusal, sourcePath: string): Oper
     : refusal.code === 'content_rejected' ? `Remove the matched junk from ${sourcePath}, then import it again.`
     : refusal.code === 'write_gate_rejected' ? `The write gate refuses ${sourcePath} (external instruction-like content under write_gate.external_mode=reject); tell the user, the decision is theirs.`
     : refusal.code === 'visibility_noncanonical' ? `Write visibility: private on its own frontmatter line of ${sourcePath} (lowercase key and value), then import it again.`
+    : refusal.code === 'readers_noncanonical' ? `Write the readers key of ${sourcePath} as readable_by (lowercase, with an underscore) on its own frontmatter line, remove any other spelling, then import it again. ${READERS_FIX_EFFECT}`
     : refusal.code === 'tag_too_long' ? `Shorten the tag the message names in ${sourcePath}, or split it into shorter tags, then import it again.`
+    : refusal.code === 'slug_too_long' ? `Move ${sourcePath} to a shorter path (or give it a shorter slug: line) so its slug is at most 255 characters, then import it again.`
     : `Fix line ${refusal.line ?? '?'} of ${sourcePath}${refusal.key ? ` (key "${refusal.key}")` : ''}: one line per key with its whole value quoted. Run gbrain frontmatter validate on the file to see every problem, then import it again.`;
   return contentRefusalError(refusal, suggestion, { legacy_error: 'invalid_params' });
 }
@@ -102,10 +110,15 @@ function managedImportPathChecks(sourcePath: string): void {
     throw opError('invalid_params', 'The import path must be a well-formed source-relative path.',
       `${JSON.stringify(sourcePath)} is absolute, climbs out with "..", or has a malformed segment, so it was not imported. Rename the file or import it from inside the source root.`);
   }
-  if (isReservedSkillBundlePath(sourcePath)) {
-    throw opError('skill_bundle_required', 'Import cannot publish skill paths. Use the shared skill publisher.',
-      `${sourcePath} is a reserved skill path, so import skipped it. Publish skills with put_skill (CLI: gbrain put-skill) and the catalog expected_revision; skill text imported as knowledge is never published as instructions.`);
-  }
+  const reserved = reservedSkillPathRefusal(sourcePath);
+  if (reserved) throw reserved;
+}
+
+/** The `skill_bundle_required` refusal for a reserved skill path, or null. Managed import applies it to the slug path and to the canonical target path. */
+export function reservedSkillPathRefusal(path: string): OperationError | null {
+  if (!isReservedSkillBundlePath(path)) return null;
+  return opError('skill_bundle_required', 'Import cannot publish skill paths. Use the shared skill publisher.',
+    `${path} is a reserved skill path, so import skipped it. Publish skills with put_skill (CLI: gbrain put-skill) and the catalog expected_revision; skill text imported as knowledge is never published as instructions.`);
 }
 
 export function managedImportContent(sourcePath: string, bytes: Buffer, activePack?: ImportPack): { slug: string; content: string } {
@@ -251,12 +264,17 @@ export async function prepareManagedImportMutation(engine: BrainEngine, row: Wri
   const code = isCodeFilePath(p.sourcePath);
   const image = isImageFilePath(p.sourcePath);
   const imageBytes = image ? Buffer.from(content, 'base64') : undefined;
+  const externalOriginUri = realpathOrResolve(p.inputPath) !== realpathOrResolve(path)
+    && (!snapshot?.page.source_uri || snapshot.page.source_uri.startsWith('file:'))
+    ? pathToFileURL(realpathOrResolve(p.inputPath)).href
+    : undefined;
   const result = image
-    ? await importImageFile(engine, p.inputPath, p.sourcePath, { ...source, noEmbed: p.noEmbed, bytes: imageBytes, prepare })
+    ? await importImageFile(engine, p.inputPath, p.sourcePath, tagImportOriginUri({ ...source, noEmbed: p.noEmbed, bytes: imageBytes, prepare }, externalOriginUri))
     : code
-    ? await importCodeFile(engine, p.sourcePath, content, { ...source, noEmbed: true, prepare })
+    ? await importCodeFile(engine, p.sourcePath, content, tagImportOriginUri({ ...source, noEmbed: true, prepare }, externalOriginUri))
     : await importFromContent(engine, row.slug, content, { ...source, noEmbed: true, remote: false, preserveGateMarkers: true, prepare, fences: 'coordinated', boundedChunkWrites: true, writeGate: await ownerGateInput(engine, row, parseMarkdown(content, row.slug).frontmatter, p.sourcePath),
       coordinated: true, existingSnapshot: snapshot, activePack: p.activePack, sourcePath: p.sourcePath, filename: basename(p.sourcePath, '.md'), allowEmptyOverwrite: true,
+      ...(externalOriginUri ? { source_uri: externalOriginUri } : {}),
       segmentedOwner: { kind: 'import', principalKind: row.principal_kind, principalId: row.principal_id, baseRevision: snapshot?.revision ?? null } });
   if (!prepared && result.refusal?.code === 'invalid_fence') throw managedImportRefusal(result.refusal, p.sourcePath);
   if (!prepared) throw opError('invalid_params', result.error ?? 'The file could not be prepared.',
@@ -266,6 +284,7 @@ export async function prepareManagedImportMutation(engine: BrainEngine, row: Wri
   if (ready.slug !== row.slug || ready.observedRevision !== (snapshot?.revision ?? null)) throw opError('revision_conflict', 'The import identity changed during preparation.',
     `Page ${row.slug} in source ${row.source_id} changed while import request ${row.request_id} was prepared, so it published nothing. Import ${p.sourcePath} again against the current page.`,
     { fix: reimportFix(p.inputPath, row.source_id) });
+  if (p.plainDirectorySync && snapshot && !ready.noop) await assertPlainDirectoryFileInStep(engine, row.source_id, row.source_incarnation, snapshot, p.inputPath);
   if (!image && !ready.parsedPage) throw opError('invalid_params', 'The text import lost its prepared page.',
     `Preparing ${p.sourcePath} for import request ${row.request_id} in source ${row.source_id} produced no page, so nothing was published. Read the receipt and report it to the user if importing the file again fails the same way.`,
     { fix: receiptFix(row) });
@@ -281,6 +300,8 @@ export async function prepareManagedImportMutation(engine: BrainEngine, row: Wri
     apply: async tx => {
       const applied = await ready.apply(tx);
       await bindOrigin(tx, { sourceId: row.source_id, slug: row.slug, sourcePath: p.sourcePath });
+      // #8079: a plain-directory file that only rewrites to the page's own canonical form agrees with the page.
+      if (p.plainDirectorySync && snapshot && ready.noop) await recordPlainDirectoryAgreement(tx, row.source_id, row.source_incarnation, snapshot);
       if (project) {
         // The coordinator proved the base revision under its page guard (importFromContent `coordinated`); this is the
         // one read of the page after its last page write (the projections and the seal leave its revision unchanged):
@@ -356,6 +377,7 @@ async function prepareStreamedManagedImport(engine: BrainEngine, row: WriteReque
   if (prepared.slug !== row.slug || prepared.observedRevision !== (snapshot?.revision ?? null)) throw opError('revision_conflict', 'The import identity changed during preparation.',
     `Page ${row.slug} in source ${row.source_id} changed while import request ${row.request_id} was prepared, so it published nothing. Import ${p.sourcePath} again against the current page.`,
     { fix: reimportFix(p.inputPath, row.source_id) });
+  if (p.plainDirectorySync && snapshot && !prepared.noop) await assertPlainDirectoryFileInStep(engine, row.source_id, row.source_incarnation, snapshot, p.inputPath);
   const mutation: PreparedMutation = { observedRevision: prepared.observedRevision, noop: prepared.noop,
     trust: await ownerImportTrust(engine, row, prepared.frontmatter, p.sourcePath), deferEmbedding: p.noEmbed,
     validate: async tx => { await checkPlacement(tx); await prepared.validate(tx); },

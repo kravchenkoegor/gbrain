@@ -24,18 +24,20 @@ import { resolveAuthCapabilities } from '../core/harness/capabilities.ts';
 import { ambientOptsFrom, writebackCaller, type WritebackConfig } from '../core/facts/writeback-config.ts';
 import { resolveAgentWriteback } from '../core/facts/writeback-settings.ts';
 import { OWNER_MEMBER_KEY } from '../core/search/private-visibility.ts';
+import { credentialHolders } from '../core/access/owner.ts';
 import { hasScope, operationScopesAllowed } from '../core/scope.ts';
-import { summarizeMcpParams, dispatchToolCall, requestLogStatusForResult, requestMetaSessionId, hotMemoryOffIn, acceptedPendingReceipt, unknownToolEnvelope, errorResult, dispatchRenderContext, grantBlockedNotices, admitNotices, audienceRefusal, type ToolResult } from '../mcp/dispatch.ts';
+import { summarizeMcpParams, dispatchToolCall, requestLogStatusForResult, requestMetaSessionId, hotMemoryOffIn, hotMemoryOnIn, includeMetaIn, acceptedPendingReceipt, unknownToolEnvelope, errorResult, dispatchRenderContext, grantBlockedNotices, admitNotices, audienceRefusal, type ToolResult } from '../mcp/dispatch.ts';
 import { toAgentError } from '../core/agent-output.ts';
 import { STATUS_TOOL_NAME, statusModeOf, statusToolResult } from '../mcp/status-mode.ts';
 import { isCallable, publishGatesFromDisabled } from '../core/ops/callable.ts';
 import { scopeDeniedError } from '../core/ops/op-fix.ts';
 import { resolveStrictParamsMode } from '../mcp/validate-params.ts';
-import { GBRAIN_CLIENT_HEADER, isGbrainThinClient, resolveResultRowsMode, resultRowsForRequest, type ResultRowsMode } from '../mcp/result-rows.ts';
+import { GBRAIN_CLIENT_HEADER, isGbrainThinClient, isLegacyBridgeCatalogClient, resolveResultRowsMode, resultRowsForRequest, type ResultRowsMode } from '../mcp/result-rows.ts';
 import { buildToolDefs } from '../mcp/tool-defs.ts';
 import { withEngineScope } from '../core/engine-scope.ts';
 import {
   filterOpsForSurface,
+  grantedCompatOpsForAuth,
   advertisedOps,
   clientAdvertisedSurface,
   clampSurface,
@@ -77,6 +79,8 @@ interface McpRequestState {
   resultRows: ResultRowsMode;
   /** Large pages: the same header marks gbrain's thin client, whose default get_page mode stays whole. Never authority. */
   thinClient: boolean;
+  /** GST-4958: pre-PR gbrain-stdio-bridge without +compact-catalog; keeps legacy request_tools {} object entries. Shape only. */
+  legacyBridgeCatalog: boolean;
   /** GBRA-231: the X-Gbrain-On-Behalf-Of header (a shared agent's audience); bounded by the credential's may_act_for in dispatch. */
   onBehalfOfHeader: string | undefined;
   /** GBRA-498: the X-Gbrain-Room header (the room an answer goes into); it only marks results, never narrows or widens them. */
@@ -204,13 +208,16 @@ export function mountMcp(app: Express, ctx: ServeHttpContext): void {
     // C1: gbrain's thin client keeps full rows. The header is unverified and
     // selects a row shape only; it never gates anything security-relevant.
     const resultRows = resultRowsForRequest(req.get(GBRAIN_CLIENT_HEADER), hostResultRows);
-    const mcpOperations = filterOpsForSurface(mcpOperationsBase, surface)
+    const grantedCompat = grantedCompatOpsForAuth(authInfo, surface, surfaceCeiling);
+    const mcpOperations = filterOpsForSurface(mcpOperationsBase, surface, undefined, grantedCompat)
       .filter(op => authInfo.allowedOperations == null || authInfo.allowedOperations.includes(op.name));
     authInfo.effectiveSurface = surface;
     const surfaceAllowedOps: ReadonlySet<string> | undefined =
       surface === 'full' && authInfo.allowedOperations == null ? undefined : new Set(mcpOperations.map(o => o.name));
-    const thinClient = isGbrainThinClient(req.get(GBRAIN_CLIENT_HEADER));
-    const state: McpRequestState = { authInfo, agentName, startTime, mcpOperations, surface, surfaceCeiling, surfaceAllowedOps, resultRows, thinClient,
+    const clientHeader = req.get(GBRAIN_CLIENT_HEADER);
+    const thinClient = isGbrainThinClient(clientHeader);
+    const legacyBridgeCatalog = isLegacyBridgeCatalogClient(clientHeader);
+    const state: McpRequestState = { authInfo, agentName, startTime, mcpOperations, surface, surfaceCeiling, surfaceAllowedOps, resultRows, thinClient, legacyBridgeCatalog,
       onBehalfOfHeader: req.get(ON_BEHALF_OF_HEADER), roomHeader: req.get(ROOM_HEADER), guestHeader: req.get(GUEST_HEADER), actorHeader: req.get(ACTOR_HEADER), audienceHeader: req.get(QM_AUDIENCE_HEADER),
       userAgent: req.get('user-agent'), agentLabel: parseAgentLabel(req.get(AGENT_LABEL_HEADER)) };
     const server = createMcpRequestServer(ctx, state, writeback, writeback?.enabled ? await engine.getConfig(OWNER_MEMBER_KEY).catch(() => null) : null);
@@ -244,7 +251,8 @@ function createMcpRequestServer(
   const server = new Server(
     { name: 'gbrain', version: VERSION, description: MCP_SERVER_DESCRIPTION },
     {
-      capabilities: { tools: {}, resources: {} },
+      // listChanged: request_tools sends tools/list_changed on its own response stream after a persisted surface change.
+      capabilities: { tools: { listChanged: true }, resources: {} },
       // #4748: contract (+ opt-in writeback section) + deployment identity.
       instructions: resolveMcpInstructions(config, process.env, { writeback: writebackOpts }),
     },
@@ -252,12 +260,12 @@ function createMcpRequestServer(
   // F1: the contract for THIS token's callable set + readiness tail, resolved at initialize.
   installInstructionsResolver(server, async () => resolveMcpInstructions(config, process.env, {
     writeback: writebackOpts,
-    tools: await httpInstructionTools(engine, config, { ops: mcpOperations, surface, auth: authInfo, allowedOps: surfaceAllowedOps, cache: ctx.readinessCache, advertise: ctx.advertise ?? null }),
+    tools: await httpInstructionTools(engine, config, { ops: mcpOperations, surface, surfaceCeiling, auth: authInfo, allowedOps: surfaceAllowedOps, cache: ctx.readinessCache, advertise: ctx.advertise ?? null }),
     ...await readInstructionContent(engine),
   }));
   installCapabilitiesResource(server, async () => {
     return { transport: authTransport(authInfo), client_id: authInfo.clientId,
-      ...await resolveAuthCapabilities(authInfo, engine, config), administration: mcpAdministrationGuidance(mcpResourceUrl.toString()) };
+      ...await resolveAuthCapabilities(authInfo, engine, config, { surfaceCeiling }), administration: mcpAdministrationGuidance(mcpResourceUrl.toString()) };
   }, state.actorHeader != null || state.audienceHeader !== undefined ? undefined : createSkillResources(engine, async () => {
     const sourceId = authInfo.sourceId ?? 'default';
     const { noGrantFederatedScope } = await import('../core/source-resolver.ts');
@@ -278,7 +286,8 @@ function createMcpRequestServer(
     return server;
   }
   server.setRequestHandler(ListToolsRequestSchema, async () => listMcpTools(ctx, state));
-  server.setRequestHandler(CallToolRequestSchema, async (request) => callMcpTool(ctx, state, request));
+  server.setRequestHandler(CallToolRequestSchema, async (request, extra) => callMcpTool(ctx, state, request,
+    () => extra.sendNotification({ method: 'notifications/tools/list_changed' })));
   return server;
 }
 
@@ -313,7 +322,7 @@ async function listMcpTools(ctx: ServeHttpContext, state: McpRequestState) {
   // GST-359 C1: under a valid x-qm-actor header from an attest credential, only the operations it may run as the person.
   const attest = state.actorHeader != null && EXTERNAL_ID_RE.test(state.actorHeader) ? authInfo.attest : null;
   const visibleOps = mcpOperations.filter(op =>
-    isCallable(op, { transport: 'http', surface, scopes: authInfo.scopes, publishGates, allowedOps: surfaceAllowedOps })
+    isCallable(op, { transport: 'http', surface, scopes: authInfo.scopes, publishGates, allowedOps: surfaceAllowedOps, extraOps: grantedCompatOpsForAuth(authInfo, surface, state.surfaceCeiling) })
     && opAllowedForBoundClient(authInfo, op) && (!attest || (attest.ops.includes(op.name) && attestableOp(op.name, op))),
   );
   // WP3 (amendment 14): ONE schema mapper — the inline map this handler
@@ -354,9 +363,9 @@ async function listMcpTools(ctx: ServeHttpContext, state: McpRequestState) {
   return { tools };
 }
 
-async function callMcpTool(ctx: ServeHttpContext, state: McpRequestState, request: CallToolRequest): Promise<ToolResult> {
+async function callMcpTool(ctx: ServeHttpContext, state: McpRequestState, request: CallToolRequest, notifyToolListChanged?: () => Promise<void>): Promise<ToolResult> {
   const { engine, broadcastEvent, logFullParams } = ctx;
-  const { authInfo, agentName, startTime, mcpOperations, surface, surfaceCeiling, surfaceAllowedOps, resultRows, thinClient } = state;
+  const { authInfo, agentName, startTime, mcpOperations, surface, surfaceCeiling, surfaceAllowedOps, resultRows, thinClient, legacyBridgeCatalog } = state;
   const { name, arguments: params } = request.params;
   // A server that recovered from status-only mode answers clients still holding the status tool list (never listed).
   const statusMode = name === STATUS_TOOL_NAME ? statusModeOf(engine) : null;
@@ -413,11 +422,11 @@ async function callMcpTool(ctx: ServeHttpContext, state: McpRequestState, reques
   // ToolResult and we read isError + _meta to pick the right branch.
   // #2529: takesHoldersAllowList is a typed AuthInfo field populated by
   // verifyAccessToken from access_tokens.permissions.takes_holders for
-  // legacy bearer tokens ([] preserved as deny-all). The fail-closed
-  // ['world'] default covers OAuth-client tokens (no per-client storage
-  // yet — see TODOS.md) and pre-v29 brains (no permissions column →
-  // isUndefinedColumnError fallback in verifyAccessToken).
-  const tokenAllowList = authInfo.takesHoldersAllowList ?? ['world'];
+  // legacy bearer tokens ([] preserved as deny-all). A credential with no
+  // stored list gets the fail-closed ['world'] default (pre-v29 brains too:
+  // isUndefinedColumnError fallback in verifyAccessToken), except one bound
+  // to the brain owner, which reads every holder (GST-3058, credentialHolders).
+  const tokenAllowList = await credentialHolders(engine, authInfo.takesHoldersAllowList, authInfo.member?.id);
   // v0.34.1 (#861, D13): AuthInfo.sourceId is now a real typed field
   // populated from oauth_clients.source_id (migration v60 backfilled
   // NULL → 'default'). Pre-fix this site cast through AuthInfo and
@@ -465,6 +474,8 @@ async function callMcpTool(ctx: ServeHttpContext, state: McpRequestState, reques
       inboundFrameBytes: mcpBodyCap(),
       ...(sessionId ? { sessionId } : {}),
       ...(hotMemoryOffIn(request.params) ? { hotMemoryOff: true } : {}),
+      ...(hotMemoryOnIn(request.params) ? { hotMemoryOn: true } : {}),
+      ...(includeMetaIn(request.params) !== undefined ? { includeMeta: includeMetaIn(request.params) } : {}),
       onBehalfOf: { header: state.onBehalfOfHeader, requestMeta: (request.params as { _meta?: unknown })._meta },
       room: { header: state.roomHeader, requestMeta: (request.params as { _meta?: unknown })._meta },
       guest: { header: state.guestHeader, requestMeta: (request.params as { _meta?: unknown })._meta },
@@ -481,10 +492,12 @@ async function callMcpTool(ctx: ServeHttpContext, state: McpRequestState, reques
       surface,
       // WP4 (D2): request_tools bounds its catalog + persist by this.
       surfaceCeiling,
+      ...(notifyToolListChanged ? { notifyToolListChanged } : {}),
       // D2: a callable tool the advertised surface leaves out of tools/list (same rule as listMcpTools).
       isListed: async op => advertisedOps([op], surface, await clientAdvertisedSurface(authInfo, engine, ctx.config, ctx.advertise ?? null)).length > 0,
       resultRows,
       ...(thinClient ? { thinClient: true } : {}),
+      ...(legacyBridgeCatalog ? { legacyBridgeCatalog: true } : {}),
       // v0.31 follow-up fix: thread auth so the whoami op (and any
       // future scope-aware handlers) can introspect the caller. The
       // original D12/eE1 refactor moved dispatch into dispatchToolCall

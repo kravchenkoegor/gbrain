@@ -67,7 +67,9 @@ import {
 } from './schema-pack-checks.ts';
 import { managedPersistenceEnabled } from '../../core/persistence/ownership.ts';
 import { checkSynopsisTierCoverage } from './checks/synopsis-coverage.ts';
-import { brainScorePlanFix, checkError } from './check-fix.ts';
+import { embeddingsDisabled } from '../../core/embedding-disabled.ts';
+import { formatDoctorBrainScoreCheck } from './brain-score.ts';
+import { checkError } from './check-fix.ts';
 import type { RenderContext } from '../../core/agent-output.ts';
 
 // Same alias the local doctor keeps for its own freshness checks; the alias
@@ -205,13 +207,7 @@ export async function doctorReportRemote(
   // 3. Brain score (#4592: same scope as the connection count above)
   try {
     const health = await engine.getHealth({ sourceIds: opts.sourceIds });
-    const score = health.brain_score ?? 0;
-    checks.push({
-      name: 'brain_score',
-      status: score >= 70 ? 'ok' : score >= 50 ? 'warn' : 'fail',
-      message: `Brain score ${score}/100`,
-      ...(score >= 70 ? {} : { fix: brainScorePlanFix() }),
-    });
+    checks.push(formatDoctorBrainScoreCheck(health, await embeddingsDisabled(engine), { breakdown: false }));
   } catch (e) {
     checks.push(checkError('brain_score', 'compute', e));
   }
@@ -432,7 +428,7 @@ export async function doctorReportRemote(
   //   - grade_confidence_drift: judge self-reported confidence vs actual accuracy (CDX-11 mitigation)
   //   - voice_gate_health: voice gate failure rate over the last 7 days
   checks.push(await checkAbandonedThreads(engine, { sourceIds: opts.sourceIds }));
-  checks.push(await checkCalibrationFreshness(engine, { sourceIds: opts.sourceIds }));
+  checks.push(await checkCalibrationFreshness(engine, { sourceIds: opts.sourceIds, remote: opts.remote !== false }));
   checks.push(await checkGradeConfidenceDrift(engine, { sourceIds: opts.sourceIds }));
   checks.push(await checkVoiceGateHealth(engine, { sourceIds: opts.sourceIds }));
 

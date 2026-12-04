@@ -217,10 +217,14 @@ export async function stdioVisibleTools<T extends OperationMeta>(
   surfacedOps: T[],
 ): Promise<T[]> {
   let scopes: readonly string[] = [];
+  let scopedAllowedOps: readonly string[] | null = null;
   if (surfacedOps.some(op => op.requiredScopes?.length) && !isEngineDegraded(engine)) {
     try {
       const verified = await verifyLocalWriter(engine, await readLocalWriter(engine, 'stdio'));
-      if (verified.remote) scopes = verified.grant.scopes;
+      if (verified.remote) {
+        scopes = verified.grant.scopes;
+        scopedAllowedOps = verified.grant.operations;
+      }
     } catch {}
   }
   // Degraded serve (db-availability 4c): fail-closed WITHOUT touching the
@@ -243,7 +247,10 @@ export async function stdioVisibleTools<T extends OperationMeta>(
   // Agent contract v1 (A2): the one callability predicate. The surface was
   // applied by the caller (surfacedOps), so 'full' here adds no filter.
   const publishGates = publishGatesFromDisabled(surfacedOps, gateDisabled);
-  return surfacedOps.filter(op => isCallable(op, { transport: 'stdio', surface: 'full', scopes, publishGates }));
+  return surfacedOps.filter(op =>
+    isCallable(op, { transport: 'stdio', surface: 'full', scopes, publishGates })
+    && (!op.requiredScopes?.length || scopedAllowedOps == null || scopedAllowedOps.includes(op.name)),
+  );
 }
 
 // ─── #4409: in-flight stdio RPC tracking ────────────────────────────────
@@ -293,6 +300,10 @@ function stdioSurfaceSession(
       process.stderr.write(`[gbrain-serve] surface_widened from=${from} to=${to} op=request_tools added=${added.length}\n`);
       Promise.resolve(server()?.sendToolListChanged()).catch(() => { /* best-effort */ });
     },
+    onEnablePack: ({ pack, added }) => {
+      process.stderr.write(`[gbrain-serve] pack_enabled pack=${pack} op=request_tools added=${added.length}\n`);
+      Promise.resolve(server()?.sendToolListChanged()).catch(() => { /* best-effort */ });
+    },
   });
   let pending: Notice | null = opts.invalidSurfaceEnv ? surfaceEnvInvalidNotice(opts.invalidSurfaceEnv, session.surface, session.source) : null;
   const finishResult = (result: ToolResult, dispatchRenderContext: DispatchModule['dispatchRenderContext']): ToolResult => {
@@ -334,6 +345,25 @@ export async function stdioAmbientOpts(engine: BrainEngine, writeback: Writeback
       throw error;
     }),
   });
+}
+
+/**
+ * Onboarding PR 2 (d13): the hook lane a stdio serve answers for. 'owner' only when its member binding
+ * (--stdio-member, else config mcp.stdio_member) is nobody or the brain owner; a member-bound, read-only or
+ * unreadable binding gets nothing pushed.
+ */
+export async function stdioFirstSessionLane(engine: BrainEngine, opts: { readOnly: boolean; stdioMember?: string }): Promise<'owner' | 'member' | 'read_only'> {
+  if (opts.readOnly) return 'read_only';
+  try {
+    const { stdioMemberId } = await import('../core/access/caller.ts');
+    if ((opts.stdioMember ?? await stdioMemberId(engine, { strict: true })) === null) return 'owner';
+    const member = (await stdioMemberIdentity(engine, opts.stdioMember)).find(p => p.startsWith('member:'))?.slice('member:'.length);
+    if (!member) return 'member';
+    const { ownerMemberId } = await import('../core/access/owner.ts');
+    return member === await ownerMemberId(engine) ? 'owner' : 'member';
+  } catch {
+    return 'member';
+  }
 }
 
 export async function startMcpServer(engine: BrainEngine, opts: { surface?: McpSurface; surfaceSource?: SurfaceSource; invalidSurfaceEnv?: string; sourceGuard?: boolean; onBootPhase?: (phase: string) => void; access?: McpAccess; advertise?: McpSurface; stdioMember?: string } = {}) {
@@ -411,7 +441,7 @@ export async function startMcpServer(engine: BrainEngine, opts: { surface?: McpS
         if (verified.remote) scopes = verified.grant.scopes;
       } catch {}
     }
-    return { transport: 'stdio', scopes, surface: session.surface, surface_source: session.source, access: session.readOnly ? 'read-only' : 'full', source_id: scope.sourceId,
+    return { transport: 'stdio', scopes, surface: session.surface, surface_source: session.source, access: session.readOnly ? 'read-only' : 'full', source_id: scope.sourceId, ...(session.enabledPacks.size > 0 ? { enabled_packs: [...session.enabledPacks] } : {}),
       available_operations: available,
       administration: mcpAdministrationGuidance(),
       shared_skills: { protocol_version: 2, catalog: available.includes('list_skills') && available.includes('get_skill'),
@@ -440,11 +470,12 @@ export async function startMcpServer(engine: BrainEngine, opts: { surface?: McpS
   // subtraction happens per request (stdioVisibleTools) — no caching, so a
   // `gbrain config set mcp.publish_skills true` takes effect on the next
   // tools/list without a serve restart (matches the HTTP transports).
-  server.setRequestHandler(ListToolsRequestSchema, async () => trackStdioRpc(() => gate.list(async () => ({
-    tools: statusMode && isEngineDegraded(engine)
-      ? [STATUS_TOOL_DEF]
-      : buildToolDefs(await listing.listed(await stdioVisibleTools(engine, session.surfacedOps)), { strictParams }),
-  }))));
+  server.setRequestHandler(ListToolsRequestSchema, async () => trackStdioRpc(() => gate.list(async () => {
+    if (statusMode && isEngineDegraded(engine)) return { tools: [STATUS_TOOL_DEF] };
+    const tools = buildToolDefs(await listing.listed(await stdioVisibleTools(engine, session.surfacedOps)), { strictParams });
+    listing.noteServed(tools.map(t => t.name));
+    return { tools };
+  })));
 
   // #4583 (fixes #4564's misrouted-write symptom): once-per-process advisory
   // for unscoped default writes on a multi-source brain; latch semantics live
@@ -459,7 +490,7 @@ export async function startMcpServer(engine: BrainEngine, opts: { surface?: McpS
   // shape and cast through `any` (the SDK accepts it via the ServerResult union).
   server.setRequestHandler(CallToolRequestSchema, async (request: any): Promise<any> => trackStdioRpc(() => withRequestConfigSnapshot(engine, async () => {
     const { name, arguments: params } = request.params;
-    const [{ dispatchToolCall, dispatchRenderContext, requestMetaSessionId, hotMemoryOffIn }, { getBrainHotMemoryMeta }] = await gate.awaitCall();
+    const [{ dispatchToolCall, dispatchRenderContext, requestMetaSessionId, hotMemoryOffIn, hotMemoryOnIn, includeMetaIn }, { getBrainHotMemoryMeta }] = await gate.awaitCall();
     // F4: status-only mode answers gbrain_status and refuses the rest until
     // a tool call's re-probe finds the brain openable (then dispatch normally).
     if (statusMode) {
@@ -499,7 +530,7 @@ export async function startMcpServer(engine: BrainEngine, opts: { surface?: McpS
       // stdio stays remote/untrusted.
       transport: 'stdio', inboundFrameBytes: MCP_STDIO_MAX_MESSAGE_BYTES,
       takesHoldersAllowList: ['world'],
-      ...(sessionId ? { sessionId } : {}), ...(hotMemoryOffIn(request.params) ? { hotMemoryOff: true } : {}), onBehalfOf: { requestMeta: request.params?._meta }, room: { requestMeta: request.params?._meta }, guest: { requestMeta: request.params?._meta },
+      ...(sessionId ? { sessionId } : {}), ...(hotMemoryOffIn(request.params) ? { hotMemoryOff: true } : {}), ...(hotMemoryOnIn(request.params) ? { hotMemoryOn: true } : {}), ...(includeMetaIn(request.params) !== undefined ? { includeMeta: includeMetaIn(request.params) } : {}), onBehalfOf: { requestMeta: request.params?._meta }, room: { requestMeta: request.params?._meta }, guest: { requestMeta: request.params?._meta },
       mcpCaller: { client: server?.getClientVersion()?.name, meta: request.params?._meta },
       sourceId: sourceScope.sourceId,
       ...(sourceScope.localFederatedSourceIds
@@ -521,7 +552,7 @@ export async function startMcpServer(engine: BrainEngine, opts: { surface?: McpS
       surface: session.surface,
       // WP4 (D2): stdio has no per-client rows; its surface is the ceiling
       // request_tools bounds its catalog by; its {surface} call widens the session.
-      surfaceCeiling: session.surface, stdioSurface: session, revealTools: listing.reveal, isListed: listing.isListed,
+      surfaceCeiling: session.surface, stdioSurface: session, revealTools: listing.reveal, isListed: listing.isListed, servedToClient: listing.servedToClient,
       resultRows,
     }), dispatchRenderContext);
   })));
@@ -540,19 +571,21 @@ export async function startMcpServer(engine: BrainEngine, opts: { surface?: McpS
   const bootEngineDependents = async (): Promise<void> => {
     // Retrieval Reflex (#1981, D9=C): the resolve/turn_context/context_pack (+ delegated sync/sweep) IPC listener. Wiring
     // shared with `serve --http` via bindResolveIpcForServe (#4474) — best-effort; failure to bind never blocks the MCP server.
-    const [{ createPersistenceIpcProvider, residentPersistenceConfig }, { bindResolveIpcForServe }] = await Promise.all([import('../core/persistence/provider.ts'), import('./resolve-ipc-binding.ts')]);
+    const [{ servePersistenceIpcProvider, residentPersistenceConfig }, { bindResolveIpcForServe }] = await Promise.all([import('../core/persistence/provider.ts'), import('./resolve-ipc-binding.ts')]);
     bootPhase('source_scope');
     const { sourceId: ipcSourceId } = await resolveMcpStdioSourceScope(engine);
     bootPhase('persistence_consumer');
     const lean = readOnlyServeSkipsResidentDuties(!!session.readOnly, engine.kind);
-    const persistence = lean ? undefined : await createPersistenceIpcProvider(engine, residentPersistenceConfig(config) ?? { engine: engine.kind });
+    const persistence = lean ? undefined : await servePersistenceIpcProvider(engine, residentPersistenceConfig(config) ?? { engine: engine.kind });
     bootPhase('resolve_ipc_bind');
-    ipcBinding = await bindResolveIpcForServe(engine, ipcSourceId, persistence, { rememberCallable: () => !session.allowedOps || session.allowedOps.has('remember'), lean });
+    const firstSessionLane = await stdioFirstSessionLane(engine, { readOnly: lean || !!session.readOnly, stdioMember: opts.stdioMember });
+    ipcBinding = await bindResolveIpcForServe(engine, ipcSourceId, persistence, { rememberCallable: () => !session.allowedOps || session.allowedOps.has('remember'), lean, firstSessionLane });
     import('../core/onboard/mcp-onboarding.ts').then(m => m.startOnboardingRefresher(engine, { idle: () => _stdioRpcsInFlight === 0 })).catch(() => { /* coaching is best-effort */ });
     if (lean) return void process.stderr.write(READ_ONLY_SERVE_NOTE);
 
     // v0.45.7 ambient recall: age out stale session cursors once per serve boot (7-day TTL, indexed DELETE). Best-effort — GC failure never blocks serve.
     gcSessionContextState(engine).catch(() => {});
+    import('../core/household/at-risk.ts').then(m => m.refreshAtRiskCandidates(engine)).catch(() => {}); // R2-Q: at_risk candidates rebuilt once per boot
 
     // Startup maintenance sweep [ENG-5][CX-P0.1+P0.3]: the serve process is
     // the lock owner, so it runs the bounded sweep that ingests the corpus +

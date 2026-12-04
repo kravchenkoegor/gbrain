@@ -167,15 +167,40 @@ describe('race hunt plan', () => {
     expect(plan.shards.every(s => s.estimateMs <= RACE_SHARD_BUDGET_MS)).toBe(true);
   });
 
+  test('a 3-iteration floor past 24 shards runs every file in a third group of up to 36 shards', () => {
+    const root = armsRepo(30);
+    const plan = planRaceHunt(root, { day: 0 }, weights(Object.fromEntries(list(30).map(f => [f, 15 * 60_000]))));
+    expect(plan.unrun).toEqual([]);
+    expect(plan.files.map(f => f.file)).toEqual(list(30));
+    expect(plan.files.every(f => f.iterations === RACE_MIN_ITERATIONS)).toBe(true);
+    expect(plan.shards.length).toBeGreaterThan(2 * RACE_MAX_SHARDS);
+    expect(plan.shards.length).toBeLessThanOrEqual(RACE_FLOOR_MAX_SHARDS);
+    // gstack-timing-ok: a planned estimate from the weights map, not elapsed time
+    expect(plan.shards.every(s => s.estimateMs <= RACE_SHARD_BUDGET_MS)).toBe(true);
+  });
+
   test('a set that does not fit at 3 iterations fails "race hunt over budget" naming the unrun files', () => {
-    const root = armsRepo(10);
-    const plan = planRaceHunt(root, { day: 0 }, weights(Object.fromEntries(list(10).map(f => [f, 40 * 60_000]))));
+    const root = armsRepo(20);
+    const plan = planRaceHunt(root, { day: 0 }, weights(Object.fromEntries(list(20).map(f => [f, 40 * 60_000]))));
     expect(plan.unrun.length).toBeGreaterThan(0);
     const report = buildReport({ plan, planResult: 'success', shardsResult: 'success', manifests: [], exemptions: { exemptions: [], openIssues: [] }, today: '2026-10-05', artifact: '' });
     expect(report.exit).toBe(1);
     expect(report.summary).toContain('### Race hunt over budget');
     expect(report.errors.join('\n')).toContain('race hunt over budget');
     for (const f of plan.unrun) expect(report.summary).toContain(f);
+  });
+
+  // Test run 44479724268: 1,078 importers of changed helpers joined the 837
+  // listed arms, the floor filled alphabetically and 193 listed arms never ran.
+  test('listed arms take the 3-iteration floor before helper importers that sort ahead of them', () => {
+    const extras = Array.from({ length: 30 }, (_, i) => `test/aa-importer-${String(i).padStart(2, '0')}.test.ts`);
+    const files: Record<string, string> = { 'test/postgres-unit-arms.txt': `${list(20).join('\n')}\n` };
+    for (const f of [...list(20), ...extras]) files[f] = "for (const b of testBackends()) describe(b, () => { test('x', () => {}); });\n";
+    const root = repo(files).root;
+    const plan = planRaceHunt(root, { day: 0, extra: extras }, weights(Object.fromEntries([...list(20), ...extras].map(f => [f, 15 * 60_000]))));
+    expect(plan.unrun.length).toBeGreaterThan(0);
+    expect(plan.unrun.every(f => extras.includes(f))).toBe(true);
+    for (const f of list(20)) expect(plan.files.map(x => x.file)).toContain(f);
   });
 });
 

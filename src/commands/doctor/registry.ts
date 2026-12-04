@@ -21,6 +21,8 @@
 
 import { resolverHealthEntry, retrievalReflexEntry, skillConformanceEntry } from './checks/skill-group.ts';
 import { skillHealthEntry } from './checks/skill-health.ts';
+import { skillSaveHooksEntry } from './checks/skill-save-hooks.ts';
+import { skillFollowHealthEntry } from './checks/skill-follow-health.ts';
 import {
   bootstrapChecksEntry,
   memorableRelayEntry,
@@ -43,12 +45,14 @@ import {
   connectionGateEntry,
 } from './checks/db-connection.ts';
 import { ipcSocketPathEntry } from './checks/local-ipc.ts';
+import { rustEngineAddonEntry } from './checks/rust-engine-addon.ts';
 import { functionSearchPathEntry } from './checks/function-search-path.ts';
 import { guardLedgerChecksEntry } from './checks/guard-ledger-checks.ts';
 import { ownerOnlyMarksTriggersEntry } from './checks/owner-only-marks-triggers.ts';
 import { postgresTlsEntry } from './checks/postgres-tls.ts';
 import { databaseEncodingEntry } from './checks/database-encoding.ts';
 import { schemaFunctionBodiesEntry } from './checks/schema-function-bodies.ts';
+import { schemaPackActiveEntry } from './checks/schema-pack-active.ts';
 import {
   pgvectorEntry,
   rlsEntry,
@@ -101,11 +105,20 @@ import { factsPagesEntry } from './checks/facts-pages.ts';
 import { embedBackfillStalledEntry } from './checks/embed-backfill-stalled.ts';
 import { contentDriftSweepEntry } from './checks/content-drift-sweep.ts';
 import { connectorAccountMismatchEntry } from './checks/connector-account-mismatch.ts';
+import { ownerIdentityEntry } from './checks/owner-identity.ts';
 import { legacyJobAuthorityEntry } from './checks/legacy-job-authority.ts';
 import { legacyTokenGrantsEntry } from './checks/legacy-token-grants.ts';
 import { unscopedMultiUserTokenEntry } from './checks/unscoped-multi-user-token.ts';
 import { grantNewOpsEntry } from './checks/grant-new-ops.ts';
-import { linksExtractionLagEntry, syncFreshnessEntry, searchModeEntry } from './checks/sync-search.ts';
+import {
+  linksExtractionLagEntry,
+  syncFreshnessEntry,
+  searchModeEntry,
+  wedgedQueueEntry,
+  orphanedPrivateQueueEntry,
+  googleOauthEntry,
+  graphSignalsCoverageEntry,
+} from './checks/sync-search.ts';
 import { persistenceConsumersEntry, serveBuildDriftEntry } from './checks/persistence-consumers.ts';
 import { ownerHostStaleEntry } from './checks/owner-host-stale.ts';
 import { embeddingPlaneDisagreementEntry } from './checks/embedding-plane.ts';
@@ -116,19 +129,26 @@ import { gitWriterEntry } from './checks/git-writer.ts';
 import { foreignWritersEntry } from './checks/foreign-writers.ts';
 import { retrievalFeedbackEntry } from './checks/retrieval-feedback.ts';
 import { transcriptSecretExposureEntry } from './checks/transcript-secrets.ts';
+import { secretStoreEntry } from './checks/secret-store.ts';
 import { autoChronicleEntry } from './checks/auto-chronicle.ts';
 import { factsDrainEntry } from './checks/facts-drain.ts';
 import { wakeshiftEntry } from './checks/wakeshift.ts';
 import { wakeshiftOpenclawEntry } from './checks/wakeshift-openclaw.ts';
 import { factTakeVectorsEntry } from './checks/vector-coverage.ts';
 import { decideHealthEntry } from './checks/decide.ts';
+import { learningNoteEntry } from './checks/learning-note.ts';
+import { firstSessionSuggestionEntry } from './checks/first-session-suggestion.ts';
 import { memoryProposalsEntry } from './checks/memory-proposals.ts';
+import { policyValidEntry } from './checks/policy-valid.ts';
+import { policyServedEntry } from './checks/policy-served.ts';
+import { policyHookEntry } from './checks/policy-hook.ts';
+import { rulesRegressionEntry } from './checks/rules-regression.ts';
 import { supersessionCalibrationEntry } from './checks/supersession-calibration.ts';
 import { factAdmissionFloorsEntry } from './checks/fact-admission-floors.ts';
 import { unlinkedFactsEntry } from './checks/unlinked-facts.ts';
 import { edgeValidityEntry } from './checks/edge-validity.ts';
 import { coreMemoryEntry } from './checks/core-memory.ts';
-import { entityDuplicatesEntry, personTitleDuplicatesEntry } from './checks/entity-duplicates.ts';
+import { dedupeAutoLinksEntry, entityDuplicatesEntry, personTitleDuplicatesEntry } from './checks/entity-duplicates.ts';
 import { plannerStatsEntry } from './checks/planner-stats.ts';
 import { revisionBackfillEntry } from './checks/revision-backfill.ts';
 import { beliefLedgerEntry } from './checks/belief-ledger.ts';
@@ -137,6 +157,8 @@ import { provenanceStampDriftEntry } from './checks/provenance-stamp-drift.ts';
 import { trustScanEntry } from './checks/trust-scan.ts';
 import { trustSourcesUnclaimedEntry } from './checks/trust-sources-unclaimed.ts';
 import { trustReleaseUnpreviewedEntry } from './checks/trust-release-unpreviewed.ts';
+import { writeGateHoldAmbiguousEntry } from './checks/write-gate-hold-ambiguous.ts';
+import { writeGateHoldsStrandedEntry } from './checks/write-gate-holds-stranded.ts';
 import { harnessWiringDoctorEntry } from './checks/harness-wiring.ts';
 import { agentContractEntry } from './checks/agent-contract.ts';
 import { chatFallbackChainEntry } from './checks/chat-fallback.ts';
@@ -163,11 +185,14 @@ import { sharedAgentAccessEntry } from './checks/shared-agent-access.ts';
 import { ownerReadsRestrictedEntry } from './checks/owner-reads-restricted.ts';
 import { accessLineageEntry } from './checks/access-lineage.ts';
 import { accessLabelledOnlyEntry } from './checks/access-labelled-only.ts';
+import { accessPagesReadByNobodyEntry } from './checks/access-pages-read-by-nobody.ts';
+import { accessReachEntry } from './checks/access-reach.ts';
 import { attestReadAccessEntry } from './checks/attest-read-access.ts';
 import { guestSourceEntry } from './checks/guest-source.ts';
 import { originTwinsEntry } from './checks/origin-twins.ts';
 import { slugPathMismatchEntry } from './checks/slug-path-mismatch.ts';
 import { renameIdentityDowngradesEntry } from './checks/rename-identity-downgrades.ts';
+import { legacySlugSpellingsEntry } from './checks/legacy-slug-spellings.ts';
 import { unindexedFilesEntry } from './checks/unindexed-files.ts';
 import { syncLandingGapsEntry } from './checks/landing-gaps.ts';
 import { derivedOriginParkedEntry, purgeParkedPagesEntry } from './checks/purge-parks.ts';
@@ -184,6 +209,7 @@ import { managedSyncConvergenceEntry } from './checks/managed-sync-convergence.t
 import { managedSyncBlockedEntry } from './checks/managed-sync-blocked.ts';
 import { syncAdmissionEntry } from './checks/sync-admission.ts';
 import { atomHeldFailedEntry } from './checks/atom-holds.ts';
+import { modelBatchesStuckEntry } from './checks/model-batches.ts';
 import { extractionInputTruncatedEntry } from './checks/extraction-input.ts';
 import { derivationUnpricedModelEntry } from './checks/derivation-pricing.ts'; // PR 4 (Wave B incremental derivation, transcripts)
 import {
@@ -201,6 +227,7 @@ import {
 import { StatementDeadlineError, deadlineBoundEngine, withStatementDeadline, type StatementDeadline } from '../../core/statement-deadline.ts';
 import type { Check } from '../doctor.ts';
 import { infoCheck } from './check-fix.ts';
+import { entryRunsAtPriority } from './priority.ts';
 import { withGitListingCache } from '../../core/git-visible-files.ts';
 import type { BrainEngine } from '../../core/engine.ts';
 import { applyLastKnown, lastKnownMode, queueRefresh, readLastKnown, unmeasuredCheck, writeLastKnown, type EntryOutcome, type LastKnownMode } from './last-known.ts';
@@ -210,6 +237,8 @@ export const DOCTOR_CHECK_REGISTRY: readonly DoctorEntry[] = [
   retrievalReflexEntry,
   skillConformanceEntry,
   skillHealthEntry,
+  skillSaveHooksEntry,
+  skillFollowHealthEntry,
   skillpackUpdateEntry,
   bootstrapChecksEntry,
   memorableRelayEntry,
@@ -225,6 +254,7 @@ export const DOCTOR_CHECK_REGISTRY: readonly DoctorEntry[] = [
   harnessWiringDoctorEntry,
   agentContractEntry,
   pgliteDataDirEntry,
+  rustEngineAddonEntry,
   ipcSocketPathEntry,
   projectionResidentEntry,
   offlineConnectionEntry,
@@ -265,6 +295,8 @@ export const DOCTOR_CHECK_REGISTRY: readonly DoctorEntry[] = [
   ownerReadsRestrictedEntry,
   accessLineageEntry,
   accessLabelledOnlyEntry,
+  accessPagesReadByNobodyEntry,
+  accessReachEntry,
   attestReadAccessEntry,
   guestSourceEntry,
   rlsEntry,
@@ -275,6 +307,7 @@ export const DOCTOR_CHECK_REGISTRY: readonly DoctorEntry[] = [
   databaseEncodingEntry,
   schemaVersionEntry,
   schemaFunctionBodiesEntry,
+  schemaPackActiveEntry,
   rlsEventTriggerEntry,
   embeddingsEntry,
   embeddingProviderEntry,
@@ -328,7 +361,13 @@ export const DOCTOR_CHECK_REGISTRY: readonly DoctorEntry[] = [
   gitWriterEntry,
   foreignWritersEntry,
   decideHealthEntry,
+  learningNoteEntry,
+  firstSessionSuggestionEntry,
   memoryProposalsEntry,
+  policyValidEntry,
+  policyServedEntry,
+  policyHookEntry,
+  rulesRegressionEntry,
   unlinkedFactsEntry,
   edgeValidityEntry,
   autoChronicleEntry,
@@ -346,6 +385,9 @@ export const DOCTOR_CHECK_REGISTRY: readonly DoctorEntry[] = [
   trustScanEntry,
   trustSourcesUnclaimedEntry,
   trustReleaseUnpreviewedEntry,
+  writeGateHoldAmbiguousEntry,
+  // Held writes no live page matches: held for a soft-deleted page, or for no page (doctor/checks/write-gate-holds-stranded.ts).
+  writeGateHoldsStrandedEntry,
   coreMemoryEntry,
   persistenceConsumersEntry,
   // GBRA-133: this role's session connections across every process, against the pooler's limit (read-only).
@@ -353,12 +395,15 @@ export const DOCTOR_CHECK_REGISTRY: readonly DoctorEntry[] = [
   runtimeBuildSkewEntry,
   cliSocketRefusalsEntry,
   atomHeldFailedEntry,
+  // #9820: the opt-in Anthropic batch route's unconfirmed, quarantined, expired or unapplied batches (read-only).
+  modelBatchesStuckEntry,
   extractionInputTruncatedEntry,
   derivationUnpricedModelEntry,
   ghostPagesEntry,
   originTwinsEntry,
   slugPathMismatchEntry,
   renameIdentityDowngradesEntry,
+  legacySlugSpellingsEntry,
   purgeParkedPagesEntry,
   derivedOriginParkedEntry,
   purgeMirrorEntry,
@@ -374,6 +419,8 @@ export const DOCTOR_CHECK_REGISTRY: readonly DoctorEntry[] = [
   personTitleDuplicatesEntry,
   // plan autoplan-20261117192252 PR 1: likely duplicate person and company pages by key, name and slug shape (read-only).
   entityDuplicatesEntry,
+  // GST-3609 PR C: the person links gbrain dedupe auto --apply made in the last 24 h, by class, with undo (informational, always ok).
+  dedupeAutoLinksEntry,
   // GST-1601: the one-sided local edits adopted in the last 24 h per source (informational, always ok).
   localEditAdoptionsEntry,
   // GBRA-221: live fence rows on imported pages whose body is outside-authored text (review only).
@@ -386,8 +433,16 @@ export const DOCTOR_CHECK_REGISTRY: readonly DoctorEntry[] = [
   storageManifestEntry,
   // GST-2731: facts pages (type: facts) with fact lines that carry no date (read-only; the fix asks the user for the dates).
   factsPagesEntry,
+  // GST-2988 PR 3: secret store entries, backups, keys and escrow, spool, held-back commits and side refs (read-only).
+  secretStoreEntry,
+  // GST-3216: who gbrain takes the owner to be; warns on shared identifiers and ambiguous owner pages (read-only).
+  ownerIdentityEntry,
   fenceIntegrityEntry,
   searchModeEntry,
+  wedgedQueueEntry,
+  orphanedPrivateQueueEntry,
+  googleOauthEntry,
+  graphSignalsCoverageEntry,
 ];
 
 /**
@@ -501,7 +556,7 @@ export function runDoctorRegistry(ctx: DoctorContext, entries: readonly DoctorEn
     const checks: Check[] = [];
     let entryBudgetMs: number | null = null;
     for (const entry of entries) {
-      if (!selected(entry, ctx.only)) continue;
+      if (!selected(entry, ctx.only) || (!CONNECTION_LANE.has(entry) && !entryRunsAtPriority(entry, ctx.priority ?? 'all'))) continue;
       if (!CONNECTION_LANE.has(entry) && !entryRunsAt(entry.tier, tier)) {
         if (lastKnown && entryRunsAt(entry.tier, 'standard')) outcomes.push({ entry, state: 'not_run', checks: [], elapsed_ms: 0 });
         continue;
@@ -541,7 +596,7 @@ export function runDoctorRegistry(ctx: DoctorContext, entries: readonly DoctorEn
         if (ctx.connectError instanceof DoctorBudgetError) {
           const at = entries.indexOf(entry);
           for (const later of entries.slice(at + 1)) {
-            if (CONNECTION_LANE.has(later) || !entryRunsAt(later.tier, tier) || !selected(later, ctx.only)) continue;
+            if (CONNECTION_LANE.has(later) || !entryRunsAt(later.tier, tier) || !selected(later, ctx.only) || !entryRunsAtPriority(later, ctx.priority ?? 'all')) continue;
             checks.push(...later.emits.filter((n) => !ctx.only || ctx.only.has(n)).map((n) => budgetUnknownCheck(n, ctx.connectError instanceof DoctorBudgetError ? ctx.connectError.elapsedMs : 0, ctx.deadline?.budgetMs ?? 0, 'overall')));
           }
         }

@@ -116,6 +116,7 @@ import type { ScanWork } from './secret-scan-work.ts';
 export { createScanWork, type ScanWork } from './secret-scan-work.ts';
 import { COOKIE_PRECHECK_RE, ECHO_MAX_UNIQUE_COOKIE, cookieHeaderValues, curlContinues } from './secret-scan-cookie.ts';
 import { compileTranscriptPatterns } from './secret-scan-transcript.ts';
+import { previewLineSpans, shareLinkPatterns, shareLinkValueForms } from './secret-scan-share-links.ts';
 export { TRANSCRIPT_LANE_SCAN_OPTS, trailingDanglingLabel } from './secret-scan-labeled.ts';
 
 // ── Patterns ────────────────────────────────────────────────────────────────
@@ -232,11 +233,12 @@ const BASIC_BARE = 'basic\\s{1,16})([A-Za-z0-9+/=]{16,2048})(?![A-Za-z0-9+/=])';
  */
 const URL_PASSWORD_PLACEHOLDER_RE = /^(?:<[^<>]*>|\$\{[^{}]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\*+|[xX]+)$/;
 
-/** `url_credentials` validate: the password segment is not a placeholder. */
+/** `url_credentials` validate: the password is not a placeholder; one holding a raw `@` always counts as real. */
 function urlPasswordIsReal(value: string): boolean {
   const schemeEnd = value.indexOf('://') + 3;
   const colon = value.indexOf(':', schemeEnd);
-  return !URL_PASSWORD_PLACEHOLDER_RE.test(value.slice(colon + 1, -1));
+  const password = value.slice(colon + 1, -1);
+  return password.includes('@') || !URL_PASSWORD_PLACEHOLDER_RE.test(password);
 }
 
 /**
@@ -330,6 +332,7 @@ const CORE_PATTERNS: ReadonlyArray<CorePattern> = [
     prebuilt: true,
     escaped: `(${ESCAPE_BOUNDARY})${JWT_VALUE}`,
   },
+  ...shareLinkPatterns(ESCAPE_BOUNDARY),
   // ── Catch-alls: LAST, so vendor/JWT attribution above claims the span first.
   // Bearer: prebuilt two-group layout — the `Bearer ` keyword is the anchor
   // (group 1), only the token is the value (group 2), so the redacted text
@@ -375,11 +378,14 @@ const CORE_PATTERNS: ReadonlyArray<CorePattern> = [
   // per scheme occurrence is a constant; the precheck skips the regex on
   // lines with no `@` at all. A password over 256 chars is the accepted miss
   // (a JWT that long is still claimed by `jwt` above).
+  // Drivers split the userinfo at the LAST `@` of the authority, so a password may
+  // carry up to 8 more raw-`@` pieces; a piece cannot cross `/`, `?` or `#`, so
+  // an `@` in the path or query never extends the match.
   {
     name: 'db_url_credentials',
     source:
       '(?:postgres(?:ql)?|mysql|mongodb(?:\\+srv)?|redis|rediss|amqp|mssql):\\/\\/' +
-      '[^\\s:/@"\']{0,128}:[^\\s@"\']{1,256}@',
+      '[^\\s:/@"\']{0,128}:[^\\s@"\']{1,256}(?:@[^\\s@"\'/?#]{0,256}){0,8}@',
     precheck: (line) => line.includes('@'),
   },
   // http(s) userinfo carrying a password: a sibling of db_url_credentials,
@@ -392,10 +398,11 @@ const CORE_PATTERNS: ReadonlyArray<CorePattern> = [
   // starts with `@` (after a `host:port` authority) as a credential. A
   // password carrying a literal `/`, `?` or `#` is the accepted miss. A user
   // with no password never fires. Placeholder passwords are rejected by
-  // `validate` (URL_PASSWORD_PLACEHOLDER_RE).
+  // `validate` (URL_PASSWORD_PLACEHOLDER_RE). A raw `@` inside the password runs
+  // to the last `@` before the path, where URL parsers split the userinfo.
   {
     name: 'url_credentials',
-    source: 'https?:\\/\\/[^\\s:/@"\']{0,128}:[^\\s@"\'/?#]{1,256}@',
+    source: 'https?:\\/\\/[^\\s:/@"\']{0,128}:[^\\s@"\'/?#]{1,256}(?:@[^\\s@"\'/?#]{0,256}){0,8}@',
     flags: 'gi',
     precheck: (line) => line.includes('@'),
     validate: urlPasswordIsReal,
@@ -1033,7 +1040,7 @@ function buildPreview(hit: RawHit): string {
   // they are sorted by end too: binary-search the first span ending after
   // winStart, walk while spans begin before winEnd. Snapping an edge to a
   // span boundary cannot pull a further span into the window — one pass.
-  const byStart = (hit.spans.byStart ??= [...hit.spans.all].sort((a, b) => a.start - b.start));
+  const byStart = (hit.spans.byStart ??= previewLineSpans(lineText, hit.spans.all));
   let lo = 0;
   let hi = byStart.length;
   while (lo < hi) {
@@ -1357,13 +1364,13 @@ function addEchoValue(into: EchoDictionary, pattern: string, value: string): voi
             ? ECHO_MIN_CHARS_ENTROPY
           : VENDOR_ECHO_PATTERNS.has(pattern) ? ECHO_MIN_CHARS_VENDOR : Infinity;
   if (value.length < floor || value.length > ECHO_MAX_VALUE_CHARS || into.has(value)) return;
-  const bucket = (p: string): 'cookie' | 'vendor' | 'shared' => (p === 'cookie_header' ? 'cookie' : VENDOR_ECHO_PATTERNS.has(p) ? 'vendor' : 'shared');
+  const bucket = (p: string): 'cookie' | 'share_link' | 'vendor' | 'shared' => (p === 'cookie_header' ? 'cookie' : p === 'password_manager_share_link' ? 'share_link' : VENDOR_ECHO_PATTERNS.has(p) ? 'vendor' : 'shared');
   let used = 0;
   for (const claimedBy of into.values()) if (bucket(claimedBy) === bucket(pattern)) used++;
-  if (used >= { cookie: ECHO_MAX_UNIQUE_COOKIE, vendor: ECHO_MAX_UNIQUE_VENDOR, shared: ECHO_MAX_UNIQUE }[bucket(pattern)]) return;
+  if (used >= { cookie: ECHO_MAX_UNIQUE_COOKIE, share_link: ECHO_MAX_UNIQUE_COOKIE, vendor: ECHO_MAX_UNIQUE_VENDOR, shared: ECHO_MAX_UNIQUE }[bucket(pattern)]) return;
   into.set(value, pattern);
-  const unescaped = value.replaceAll('\\/', '/');
-  if (unescaped !== value) addEchoValue(into, pattern, unescaped);
+  const alts = pattern === 'password_manager_share_link' ? shareLinkValueForms(value) : value.includes('\\/') ? [value.replaceAll('\\/', '/')] : [];
+  for (const alt of alts) addEchoValue(into, pattern, alt);
 }
 
 /**

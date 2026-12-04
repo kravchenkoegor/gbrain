@@ -278,6 +278,8 @@ export interface ParamDef {
   items?: ParamDef;
   /** Object members (O-DX-3); a member with `required: true` lands in the schema's `required`. */
   properties?: Record<string, ParamDef>;
+  /** Alternative JSON Schema shapes accepted beside `type` (emitted as `anyOf` on the wire). */
+  anyOf?: ParamDef[];
   /** Advertised on the full MCP surface only (keeps the starter tool list inside its size budget). */
   fullSurfaceOnly?: boolean;
   /** An object param the CLI takes as repeated `--flag key=value` (`key=a,b` is a list); MCP passes the object. */
@@ -461,6 +463,12 @@ export interface AuthInfo {
   readShared?: boolean;
   readSharedUnresolved?: boolean;
   /**
+   * GST-3163: sources a token's grant names that are archived now. They are left out of `sourceId`/`allowedSources`,
+   * so no unqualified read reaches them; an explicit `source_id` naming one passes the grant check and then answers
+   * unknown_source from the liveness check (`assertExplicitSourceLive`), as it did before archiving narrowed the grant.
+   */
+  archivedSources?: string[];
+  /**
    * GBRA-575: the grant's `private_facts: granted_sources` axis, set at token
    * verification from the live row, with the same explicitly named sources.
    * MCP dispatch makes them the private-fact sources of each non-mutating call
@@ -468,7 +476,7 @@ export interface AuthInfo {
    */
   privateFacts?: { mode: 'granted_sources'; sources: string[] };
   /** Current transport ceiling applied to this authenticated request. */
-  effectiveSurface?: 'verbs' | 'starter' | 'full';
+  effectiveSurface?: 'verbs' | 'core' | 'starter' | 'full';
   /**
    * WP4 (amendment 19) — who set `surface`: 'operator' (rescope CLI/admin
    * endpoint; request_tools persist may NOT override it), 'self'
@@ -571,9 +579,9 @@ export interface OperationContext {
    * (`detail: "ceiling=<surface>"`). Unset (local CLI / direct dispatch) is
    * treated as 'full'.
    */
-  surfaceCeiling?: 'verbs' | 'starter' | 'full';
+  surfaceCeiling?: 'verbs' | 'core' | 'starter' | 'full';
   /** #9669: the tool surface MCP dispatch served this call on; a remote agent job records it. Unset for the local CLI. */
-  surface?: 'verbs' | 'starter' | 'full';
+  surface?: 'verbs' | 'core' | 'starter' | 'full';
   /**
    * GBRA-218 local `--as <member>`: the member identity a trusted local read previews. Set only by the
    * CLI with `applyRemoteReadPolicy`; `remote` stays false, so upload confinement and write trust are unchanged.
@@ -601,6 +609,12 @@ export interface OperationContext {
    * tools/list and the client is notified (tools/list_changed).
    */
   revealTools?: (names: string[]) => void;
+  /**
+   * Set by the stateless HTTP transport: sends tools/list_changed on this
+   * request's own response stream (the server has no standalone stream to
+   * push on). `request_tools` calls it after it persists a surface change.
+   */
+  notifyToolListChanged?: () => Promise<void>;
   /**
    * Subagent runtime context (v0.16+). Set by the subagent tool dispatcher when
    * dispatching an op as a tool call from an LLM loop. Used to enforce per-op
@@ -685,6 +699,16 @@ export interface OperationContext {
    * or refused, never a window. Shape only, never authority.
    */
   thinClient?: boolean;
+  /** GST-4958: pre-PR gbrain-stdio-bridge without +compact-catalog (X-Gbrain-Client). Shape only, never authority. */
+  legacyBridgeCatalog?: boolean;
+  /**
+   * Opt-in full metadata and verbose card/delivery fields (`include_meta: true`
+   * or request `_meta.include_meta: true`). Remote MCP callers default to lean
+   * (false); trusted local CLI callers and thin clients default to full (true).
+   * Shape only, never authority: safety, trust, and active degraded signals
+   * always remain intact.
+   */
+  includeMeta?: boolean;
   /**
    * Whether this caller can call `opName` on its surface right now: the MCP
    * dispatch predicate (the stdio session's surface after any `request_tools`
@@ -694,6 +718,8 @@ export interface OperationContext {
    * authority: dispatch enforces callability itself.
    */
   isCallable?: (opName: string, args?: Record<string, unknown>) => boolean;
+  /** MCP dispatch only: this connection's hidden-tool route inputs and its tool-list test, so `capabilities` reports callable and listed separately. */
+  toolAccess?: { connection: () => import('../../mcp/hidden-tool-hint.ts').ToolConnection; isListed?: (op: OperationMeta) => Promise<boolean>; servedToClient?: (name: string) => boolean };
   /**
    * Resolved global CLI options (--quiet / --progress-json / --progress-interval).
    * CLI callers populate this from `getCliOptions()`. MCP / library callers
@@ -798,6 +824,11 @@ export interface OperationContext {
    */
   localSourceImplicit?: boolean;
   /**
+   * pages-02 — true when the trusted local CLI's source came from the cwd checkout tier (local_path), which names a
+   * source as a flag does: an unsourced put there is not a silent fork. Set only with `localSourceImplicit`.
+   */
+  localSourceFromCheckout?: boolean;
+  /**
    * #5081 — explicit-read admission for a stdio connection bound by an
    * explicit tier (`GBRAIN_SOURCE` or a `.gbrain-source` pin). Set ONLY by
    * the stdio transport (src/mcp/server.ts), never from caller params and
@@ -844,6 +875,14 @@ export interface Operation {
   description: string;
   params: Record<string, ParamDef>;
   /**
+   * Three-features PR 3: what a call changes. read (nothing), brain (this brain's own data) or outside (the world
+   * beyond it). Stamped centrally by finalizeOperation (operation-load.ts) from `mutating` and the policy effect map
+   * (policy/effects.ts), so every op in the generated manifest carries one.
+   */
+  effect?: 'read' | 'brain' | 'outside';
+  /** The agent policy verb a call can derive (policy/effects.ts); enforcement checks it at dispatch (policy/dispatch-guard.ts). */
+  policyVerb?: import('../agent-verbs.ts').AgentVerb;
+  /**
    * GST-1493: one sentence with a valid call as JSON, appended to the suggestion when dispatch refuses an unknown
    * parameter, so a client that never read the schema gets the whole required shape, not only the nearest name.
    */
@@ -863,6 +902,16 @@ export interface Operation {
    * failure may say `retryable: true`.
    */
   idempotent?: boolean;
+  /**
+   * GST-4935: whether this mutating op can delete, purge, expire, remove,
+   * cancel, revoke, clear, or overwrite/replace existing data or state in
+   * place. Drives MCP `annotations.destructiveHint` on mutating tools
+   * (`readOnlyHint: false`). Non-mutating ops are always `false` (and omit
+   * `destructiveHint` on the wire per MCP ToolAnnotations, matching
+   * `idempotentHint`). Stamped centrally by finalizeOperation from
+   * OP_DESTRUCTIVE (ops/destructive.ts) unless declared inline.
+   */
+  destructive?: boolean;
   /**
    * Capability scope required to invoke this op over an authenticated
    * transport. v0.28 added `sources_admin` (manage federated sources) and

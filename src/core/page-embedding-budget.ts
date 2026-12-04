@@ -41,6 +41,7 @@ import { estimateCostFromChars } from './embedding-pricing.ts';
 import { reservationCostUsd, usageCostUsd } from './budget/reservation-cost.ts';
 import { BudgetTracker, type PricingOverrides } from './budget/budget-tracker.ts';
 import { getCurrentBudgetTracker, withBudgetTracker } from './ai/gateway.ts';
+import { readPartialEmbedProgress, type PartialEmbedProgress } from './ai/embed-batch-plan.ts';
 import { recordOnTracker } from './ai/budget-record.ts';
 import { RESERVATION_WINDOW_SQL, RESERVED_AT_SQL, reserveDerivationSpend, settleLedgerReservation, type PageSpendDecision, type PageSpendGrant,
   type PageSpendKind, type PageSpendSignature } from './page-spend.ts';
@@ -76,8 +77,8 @@ export interface PageEmbedGrant {
   /** Stale chunks left without a vector because the cap was reached. */
   deferred: number;
   capUsd: number;
-  /** Book the reservation as spent (`ok`) or release it (the provider call failed before billing). */
-  settle(outcome: { ok: boolean }): Promise<void>;
+  /** Book the reservation as spent (`ok`, optionally with a per-chunk `completed` mask) or release it (failed before billing). */
+  settle(outcome: { ok: boolean; completed?: ReadonlyArray<boolean> }): Promise<void>;
 }
 
 export type PageEmbedDecision =
@@ -154,66 +155,58 @@ export async function planPageEmbedding(engine: BrainEngine, page: BudgetPage,
   opts: { signature?: string | null; approvedCapUsd?: number; maxMarkupRatio?: number } = {}): Promise<PageEmbedDecision> {
   if (stale.length === 0) return { kind: 'unmetered' };
   const approved = opts.approvedCapUsd !== undefined;
-  const holds = await readHolds(engine, page.id);
+  // One point read per plan: the archive's frontmatter hold marker (transcript_archive.embedding_hold) and the page's
+  // budget row. An archive page names its hold in frontmatter from its first write; the first plan for it, before any
+  // budget row exists, records that hold, so a page published ahead of its hold row is never embedded without the
+  // owner's approval. An approved page keeps its row (open), so the marker holds once.
+  const holds = await engine.readPageEmbeddingBudget(page.id);
   if (!approved && holds.state === null && holds.marker && ANY_SIZE_HOLD_REASONS.includes(holds.marker)) {
-    await engine.executeRaw("INSERT INTO page_embedding_budget (page_id, state, reason) VALUES ($1, 'held', $2) ON CONFLICT (page_id) DO NOTHING", [page.id, holds.marker]);
+    await engine.recordPageEmbeddingHold(page.id, holds.marker);
     return { kind: 'held', reason: holds.marker };
   }
   if (!isLargePageBytes(pageBodyBytes(page))) {
     if (holds.state !== 'held' || !holds.reason || !ANY_SIZE_HOLD_REASONS.includes(holds.reason)) return { kind: 'unmetered' };
     if (!approved) return { kind: 'held', reason: holds.reason };
-    await engine.executeRaw("UPDATE page_embedding_budget SET state = 'open', reason = NULL, updated_at = now() WHERE page_id = $1", [page.id]);
+    await engine.openPageEmbeddingHold(page.id);
     return { kind: 'unmetered' };
   }
   const configured = await resolvePageEmbedCapUsd(engine);
   const { rate, priced } = ledgerPricePerMTok(opts.signature);
-  return engine.transaction(async tx => {
-    await tx.executeRaw('INSERT INTO page_embedding_budget (page_id) VALUES ($1) ON CONFLICT (page_id) DO NOTHING', [page.id]);
-    const [row] = await tx.executeRaw<BudgetRow>(`SELECT state, reason, embedding_signature, spent_usd, reserved_usd, cap_usd,
-        (reserved_usd > 0 AND updated_at < now() - interval '1 hour') AS stale_reservation
-      FROM page_embedding_budget WHERE page_id = $1 FOR UPDATE`, [page.id]);
-    if (!row) return { kind: 'unmetered' } as const;
-    if (row.state === 'held' && !approved) return { kind: 'held', reason: row.reason ?? 'awaiting_approval' } as const;
-    if (!approved && row.state === 'open') {
-      const junk = isSegmentedPage(page)
-        ? assessJunkWindows(await segmentedSampleWindows(tx, page.id), { max_markup_ratio: opts.maxMarkupRatio })
-        : assessSampledJunk(`${page.compiled_truth}\n${page.timeline ?? ''}`, { max_markup_ratio: opts.maxMarkupRatio });
-      if (junk.junk) {
-        const reason = junk.reasons.join(',');
-        await tx.executeRaw(`UPDATE page_embedding_budget SET state = 'held', reason = $2, updated_at = now() WHERE page_id = $1`, [page.id, reason]);
-        return { kind: 'held', reason } as const;
+  // The sampled junk check holds an open page before any spend; the grant asks for it when the row turned open since.
+  const assessJunk = async (): Promise<{ reason: string | null }> => {
+    const junk = isSegmentedPage(page)
+      ? assessJunkWindows(await segmentedSampleWindows(engine, page.id), { max_markup_ratio: opts.maxMarkupRatio })
+      : assessSampledJunk(`${page.compiled_truth}\n${page.timeline ?? ''}`, { max_markup_ratio: opts.maxMarkupRatio });
+    return { reason: junk.junk ? junk.reasons.join(',') : null };
+  };
+  const input = {
+    approved, approvedCapUsd: opts.approvedCapUsd ?? null, configuredCapUsd: configured, signature: opts.signature ?? null,
+    chunks: stale.map(chunk => ({ chunkIndex: chunk.chunk_index, costUsd: estimateCostFromChars(chunk.chunk_text.length, rate) })),
+    junk: !approved && (holds.state === null || holds.state === 'open') ? await assessJunk() : null,
+  };
+  let reservation = await engine.reservePageEmbedding(page.id, input);
+  if (reservation.kind === 'needs_junk') reservation = await engine.reservePageEmbedding(page.id, { ...input, junk: await assessJunk() });
+  if (reservation.kind === 'needs_junk') throw new Error(`page ${page.id}: the embedding grant asked twice for a junk verdict`);
+  if (reservation.kind !== 'grant') return reservation;
+  const { chunkIndexes, reservedUsd, deferred, capUsd, window } = reservation;
+  const grantedSet = new Set(chunkIndexes);
+  const grantedCosts = input.chunks.filter(c => grantedSet.has(c.chunkIndex)).map(c => c.costUsd);
+  const grant: PageEmbedGrant = {
+    chunkIndexes: grantedSet, reservedUsd, deferred, capUsd,
+    settle: ({ ok, completed }) => {
+      let bookedUsd = 0;
+      if (ok) {
+        if (!completed) bookedUsd = reservedUsd;
+        else if (completed.length === grantedCosts.length) {
+          bookedUsd = Math.min(reservedUsd, grantedCosts.reduce((sum, cost, i) => sum + (completed[i] ? cost : 0), 0));
+        } else {
+          bookedUsd = reservedUsd * (completed.filter(Boolean).length / Math.max(1, completed.length));
+        }
       }
-    }
-    const sameLedger = !row.embedding_signature || !opts.signature || row.embedding_signature === opts.signature;
-    const spent = sameLedger ? Number(row.spent_usd) + (row.stale_reservation ? Number(row.reserved_usd) : 0) : 0;
-    let reserved = sameLedger && !row.stale_reservation ? Number(row.reserved_usd) : 0;
-    const stored = row.cap_usd === null ? configured : Number(row.cap_usd);
-    const capUsd = approved ? Math.max(stored, spent + reserved + opts.approvedCapUsd!) : stored;
-    const remaining = Math.max(0, capUsd - spent - reserved);
-    const chunkIndexes = new Set<number>();
-    let reservedUsd = 0;
-    for (const chunk of [...stale].sort((a, b) => b.chunk_index - a.chunk_index)) {
-      const cost = estimateCostFromChars(chunk.chunk_text.length, rate);
-      if (reservedUsd + cost > remaining) break;
-      reservedUsd += cost;
-      chunkIndexes.add(chunk.chunk_index);
-    }
-    const deferred = stale.length - chunkIndexes.size;
-    const openWindow = reserved > 0;
-    reserved += reservedUsd;
-    const state: PageBudgetState = deferred > 0 ? 'capped' : 'open';
-    const [written] = await tx.executeRaw<{ reservation_window: string | null }>(`UPDATE page_embedding_budget SET state = $2, reason = $3, embedding_signature = COALESCE($4, embedding_signature),
-        spent_usd = $5::float8, reserved_usd = $6::float8, ${RESERVED_AT_SQL('$6::float8', '$8::boolean')},
-        cap_usd = $7::float8, updated_at = now() WHERE page_id = $1 RETURNING ${RESERVATION_WINDOW_SQL} AS reservation_window`,
-    [page.id, state, deferred > 0 ? 'cap_reached' : null, opts.signature ?? null, spent, reserved,
-      approved && Number.isFinite(capUsd) ? capUsd : row.cap_usd, openWindow]);
-    const grant: PageEmbedGrant = {
-      chunkIndexes, reservedUsd, deferred, capUsd,
-      settle: ({ ok }) => settleLedgerReservation(engine, { table: 'page_embedding_budget', pageId: page.id }, written?.reservation_window ?? null,
-        reservedUsd, ok ? reservedUsd : 0, ok && !priced ? 1 : 0),
-    };
-    return { kind: 'grant', grant } as const;
-  });
+      return engine.settlePageEmbeddingReservation(page.id, { window, reservedUsd, bookedUsd, unpricedCalls: ok && !priced ? 1 : 0 });
+    },
+  };
+  return { kind: 'grant', grant };
 }
 
 /**
@@ -301,6 +294,18 @@ class MeteredStepTracker extends BudgetTracker {
     return this.parent?.reserve(estimate);
   }
 
+  /** A step tracker carries no cap of its own, so the caller's cap is the one its calls run under. */
+  override get cap(): number | undefined { return super.cap ?? this.parent?.cap; }
+  override get capSource(): BudgetTracker['capSource'] { return super.capSource ?? this.parent?.capSource; }
+
+  override async admitReservation(estimate: Parameters<BudgetTracker['admitReservation']>[0], opts?: Parameters<BudgetTracker['admitReservation']>[1]): ReturnType<BudgetTracker['admitReservation']> {
+    if (!this.parent) return super.admitReservation(estimate, opts);
+    const decision = await this.parent.admitReservation(estimate, opts);
+    if (decision.kind === 'split') return decision;
+    try { super.reserve(estimate); } catch (error) { this.parent.release(decision.reservation); throw error; }
+    return decision;
+  }
+
   override release(reservation: ReturnType<BudgetTracker['reserve']>): void {
     this.parent?.release(reservation);
   }
@@ -376,15 +381,17 @@ export async function listBudgetLimitedPages(engine: Pick<BrainEngine, 'executeR
   return rows.map(row => ({ ...row, spent_usd: Number(row.spent_usd), cap_usd: row.cap_usd === null ? null : Number(row.cap_usd), pending_chunks: Number(row.pending_chunks), pending_chars: Number(row.pending_chars) }));
 }
 
-/** Run the provider call under a grant: booked as spent once it returns, released if it throws. */
+/** Run the provider call under a grant: booked as spent once it returns, settled proportionally on partial BudgetExhausted, released if nothing completed. */
 export async function spendGrant<T>(grant: Pick<PageEmbedGrant, 'settle'> | undefined, call: () => Promise<T>): Promise<T> {
   if (!grant) return call();
   try {
     const out = await call();
-    await grant.settle({ ok: true });
+    const partial = out && typeof out === 'object' && 'partial' in out ? (out as { partial?: PartialEmbedProgress }).partial : undefined;
+    await grant.settle(partial && partial.completed > 0 ? { ok: true, completed: partial.vectors.map(v => v !== null) } : { ok: true });
     return out;
   } catch (error) {
-    await grant.settle({ ok: false }).catch(() => {});
+    const partial = readPartialEmbedProgress(error);
+    await grant.settle(partial && partial.completed > 0 ? { ok: true, completed: partial.vectors.map(v => v !== null) } : { ok: false }).catch(() => {});
     throw error;
   }
 }

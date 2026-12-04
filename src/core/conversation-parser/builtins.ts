@@ -39,6 +39,9 @@ import type { PatternEntry } from './types.ts';
  */
 export const DEFAULT_SPEAKER_CLEAN = /^[^\p{L}\p{N}]+\s*/u;
 
+/** The Gmail thread page's speaker cleaning: the From display name without its `<address>` and quotes. */
+export const EMAIL_THREAD_SPEAKER_CLEAN = /^[^\p{L}\p{N}]+|["']?\s*<[^>]*>\s*$|["']$/gu;
+
 /**
  * Apply DEFAULT_SPEAKER_CLEAN or a pattern-specific override to a raw
  * captured speaker string. Empty-result fallback returns the original
@@ -128,9 +131,12 @@ export const BUILTIN_PATTERNS: readonly PatternEntry[] = [
     // number of long coding turns does not fall below the global 5% density
     // floor and become unparseable. The continuation-aware scorer still
     // requires an anchor on the first line or at least two valid anchors.
+    // GST-3347: only a line that opens like an anchor (`**Name** (`) is a
+    // candidate, so an answer's bold headings and `**Label:**` lines read
+    // as continuation too.
     multi_line: true,
     score_continuations_as_body: true,
-    quick_reject: /^\*\*/,
+    quick_reject: /^\*\*.+?\*\*\s*\(/,
     test_positive: [
       '**Alice Example** (2024-03-15 9:00 AM): hello',
       '**Bob Example** (2024-03-15 12:00 PM): noon',
@@ -963,7 +969,7 @@ export const BUILTIN_PATTERNS: readonly PatternEntry[] = [
     score_continuations_as_body: true,
     score_continuations_max_preamble_lines: 2,
     quick_reject: /^##\s.*\s·\s\d{4}-\d{2}-\d{2}\s/u,
-    speaker_clean: /^[^\p{L}\p{N}]+|["']?\s*<[^>]*>\s*$|["']$/gu,
+    speaker_clean: EMAIL_THREAD_SPEAKER_CLEAN,
     test_positive: [
       '## Alice Example <alice@example.com> · 2026-09-07 12:21',
       '## → Bob Example <bob@example.com> · 2026-09-07 14:05',

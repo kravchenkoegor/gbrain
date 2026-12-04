@@ -7,7 +7,7 @@ code: ACMX`). The `entity` card then lists those pages grouped by type, newest
 first, with a short preview, and `get_backlinks` pages through the rest. An
 agent briefing on an account sees all of its tickets, meetings and mail
 instead of whichever few a search ranks first. The MCP initialize
-instructions tell agents to start such a brief with `entity` and walk
+instructions tell agents to start such a brief with `entity` (`include_meta: true` over remote MCP) and walk
 `referenced_by` (or `get_backlinks`, where it is served) by type.
 
 **Say to your agent:** *"brief me on the Acme Example account"* —
@@ -63,7 +63,7 @@ CRM record: Acme Example (crm/acme-example) [crm]
     ticket (3): tickets/ticket-3, tickets/ticket-2, tickets/ticket-1
 ```
 
-Over MCP (or `gbrain entity ACMX --json`) the card carries the rows:
+Over MCP with `include_meta: true` (or locally with `gbrain entity ACMX --json`), the card carries the rows (lean remote MCP defaults to `referenced_by_count` only and omits `referenced_by` and complete non-degraded `coverage`):
 
 ```json
 "referenced_by_count": 4,
@@ -111,8 +111,8 @@ brain recognizes in your source:
 | State | Meaning | What to do |
 |---|---|---|
 | `complete` | Every page is scanned at its current content. | Nothing. |
-| `pending` | Pages were written since the last pass, or no pass ran yet. | `gbrain extract --stale --catch-up` (free). |
-| `failed` | The last pass could not build the name index. | Read `gbrain doctor --only links_extraction_lag --json`, fix, rerun. |
+| `pending` | Pages were written since the last pass, no pass ran yet, or the entity name list changed and pages have not been checked against it yet. | `gbrain extract --stale --catch-up` (free). |
+| `failed` | The last pass could not build the name index, or stopped on an error (the status error names the step). | Read `gbrain doctor --only links_extraction_lag --json`, fix, rerun. |
 | `disabled` | `auto_link` or `mentions.auto_link` is `false`. | The user's choice; `gbrain config set mentions.auto_link true` reverses it. |
 | `type_not_linkable` | Nothing links to this page type by name. | `gbrain config set mentions.entity_types +<type>`. |
 
@@ -161,9 +161,9 @@ names an alias field (`nickname`, `alias`, `trading name`, `account code`, ...),
 and a quoted defined term after the page's own name. A name is a quoted name or
 up to 4 capitalized or code words; lowercase words, possessives, common words
 (`the Board`, `Q3 Plan`) and names after `competitor`/`partner`/... are
-rejected. The full list is the [alias conventions spec](../designs/ALIAS_CONVENTIONS.md).
+rejected. The full list is the [alias conventions spec](../../internal/docs/designs/ALIAS_CONVENTIONS.md).
 `mentions.alias_deny` (or frontmatter `alias_deny:`) drops a name. The card's
-`identity_excerpt` shows other name-like lines verbatim.
+`identity_excerpt` (local or `include_meta: true` over remote MCP) shows other name-like lines verbatim.
 
 **Identity siblings.** `Account sheet: Acme Example` and `CRM record: Acme
 Example` are shown together (`identity_siblings`, never merged); a document

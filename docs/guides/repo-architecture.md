@@ -71,6 +71,10 @@ agent-repo/
 What you know. People, companies, deals, meetings, ideas, media.
 This is the repo GBrain indexes.
 
+On `gbrain-base-v2`, `originals/` and `ideas/` both use `type: concept`.
+Set `subtype: original` or `subtype: idea` in frontmatter; see
+[Idea Capture](idea-capture.md#the-authorship-test).
+
 ```
 brain/
 ├── people/                # Person dossiers (compiled truth + timeline)
@@ -119,8 +123,8 @@ without losing your agent setup.
 **Privacy.** The brain contains sensitive information (people, deals, personal
 notes). The agent repo contains operational config. Different access controls.
 
-**GBrain indexes the brain repo.** Run `gbrain sync --repo ~/brain/` to keep
-the search index current. The agent repo is not indexed by default.
+**GBrain indexes registered brain repos.** Register with `gbrain sources add <id> --path ~/brain`
+and run `gbrain sync --source <id>`; the agent repo is not indexed by default.
 
 **Multi-source nuance.** With multi-source brains
 ([multi-source-brains.md](multi-source-brains.md)), "the brain repo" means

@@ -26,6 +26,7 @@ import { inert, restClient, type GitHubClient } from '../lib/gh-issue.ts';
 import { postgresArm } from '../check-postgres-lane-coverage.ts';
 import { armMode } from './plan.ts';
 import { readArmsList } from '../postgres-unit-arms.ts';
+import { defaultWeightsPath } from '../sharding.ts';
 import {
   DEFAULT_ITERATIONS, RACE_HUNT_DOCS, STRESS_DOCS, allTestFiles, changedFiles, expandHelper, iterationEstimateMs,
   loadWeights, mineStressIterations, notStressedReason, STRESS_ITERATION_WEIGHTS, parseFileList, planShards, profileFor, redact, reproduceLine, validRef,
@@ -42,8 +43,8 @@ export const RACE_SHARD_BUDGET_MS = 55 * 60_000;
 export const RACE_BASE_SHARDS = 6;
 export const RACE_MAX_SHARDS = 12;
 export const RACE_MIN_ITERATIONS = 3;
-/** The 3-iteration floor alone may spill past RACE_MAX_SHARDS into a second group that queues behind the first (stress.yml max-parallel 12). */
-export const RACE_FLOOR_MAX_SHARDS = 24;
+/** The 3-iteration floor alone may spill past RACE_MAX_SHARDS into a second and third group of 12 that queue behind the first (stress.yml max-parallel 12). */
+export const RACE_FLOOR_MAX_SHARDS = 36;
 export const EXEMPTION_LABELS = ['master-red', 'flake', 'nightly-red'];
 const TRUSTED_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 const BOT = 'github-actions[bot]';
@@ -162,9 +163,10 @@ export function raceHuntHelperImporters(root: string, since = '26 hours ago'): {
  * of 55 minutes, growing to 12 shards; past that, every file runs at least 3
  * iterations nightly and the spare capacity rotates by day so each file still
  * reaches 10 within the week. When even 3 iterations do not fit 12 shards,
- * every file runs 3 in up to 24 shards, the second 12 queued behind the
- * first. Files are never dropped: what does not fit is `unrun` and the job
- * fails "race hunt over budget".
+ * every file runs 3 in up to 36 shards, each further 12 queued behind the
+ * ones before. Listed files take the floor before helper importers, so a widely
+ * imported helper can never push a listed arm out. Files are never dropped:
+ * what does not fit is `unrun` and the job fails "race hunt over budget".
  */
 export function planRaceHunt(root: string, opts: { day: number; extra?: string[]; diagnostic?: boolean }, weights = loadWeights(root)): Plan {
   const list = readArmsList(root);
@@ -190,7 +192,8 @@ export function planRaceHunt(root: string, opts: { day: number; extra?: string[]
     } else {
       depth = new Map();
       const floor: typeof stress = [];
-      for (const f of stress) {
+      const listed = new Set(list.files);
+      for (const f of [...stress].sort((a, b) => Number(!listed.has(a.file)) - Number(!listed.has(b.file)))) {
         if (planShards([...floor, f], RACE_MIN_ITERATIONS, RACE_SHARD_BUDGET_MS).length <= RACE_FLOOR_MAX_SHARDS) { floor.push(f); depth.set(f.file, RACE_MIN_ITERATIONS); } else unrun.push(f.file);
       }
     }
@@ -409,8 +412,8 @@ export function buildReport(r: ReportInput): { summary: string; errors: string[]
     errors.push(`${missing.length} planned work item(s) left no receipt (shards: ${r.shardsResult}). Why: an unrun iteration is not a pass. Next: read the shard logs and re-run. Docs: ${docs}`);
   }
   if (plan.unrun.length) {
-    lines.push('### Race hunt over budget', '', `These files did not fit ${RACE_FLOOR_MAX_SHARDS} shards × ${RACE_SHARD_BUDGET_MS / 60_000} minutes at ${RACE_MIN_ITERATIONS} iterations and did not run:`, ...plan.unrun.map(f => `- \`${f}\``), '', `Next: speed up the slowest listed files or add a third shard group (RACE_FLOOR_MAX_SHARDS). Docs: ${docs}`, '');
-    errors.push(`race hunt over budget: ${plan.unrun.length} file(s) did not run (${plan.unrun.slice(0, 5).join(', ')}${plan.unrun.length > 5 ? ', …' : ''}). Why: files are never dropped silently. Next: speed up the slowest files or add a third shard group (RACE_FLOOR_MAX_SHARDS). Docs: ${docs}`);
+    lines.push('### Race hunt over budget', '', `These files did not fit ${RACE_FLOOR_MAX_SHARDS} shards × ${RACE_SHARD_BUDGET_MS / 60_000} minutes at ${RACE_MIN_ITERATIONS} iterations and did not run:`, ...plan.unrun.map(f => `- \`${f}\``), '', `Next: speed up the slowest listed files or add a shard group of 12 (RACE_FLOOR_MAX_SHARDS). Docs: ${docs}`, '');
+    errors.push(`race hunt over budget: ${plan.unrun.length} file(s) did not run (${plan.unrun.slice(0, 5).join(', ')}${plan.unrun.length > 5 ? ', …' : ''}). Why: files are never dropped silently. Next: speed up the slowest files or add a shard group of 12 (RACE_FLOOR_MAX_SHARDS). Docs: ${docs}`);
   }
   if (plan.notStressed.length) { lines.push('### Not stressed', ''); for (const n of plan.notStressed) lines.push(`- \`${n.file}\`: ${n.reason}`); lines.push(''); }
   const runtimeSkips = r.manifests.flatMap(m => m.files.filter(f => f.status === 'not-stressed'));
@@ -493,10 +496,11 @@ async function main(argv: string[]): Promise<number> {
     const logs = argv.slice(1);
     const mined = mineStressIterations(logs.map(path => readFileSync(path, 'utf8')));
     if (!mined.size) { console.error('mine-iterations: no stress iterations in the given logs'); return 1; }
-    const path = join(ROOT, STRESS_ITERATION_WEIGHTS);
+    const path = defaultWeightsPath('stress', ROOT);
+    mkdirSync(dirname(path), { recursive: true });
     const merged = new Map([...(existsSync(path) ? Object.entries(JSON.parse(readFileSync(path, 'utf8')) as Record<string, number>) : []), ...mined]);
     writeFileSync(path, `${JSON.stringify(Object.fromEntries([...merged].sort(([a], [b]) => (a < b ? -1 : 1))), null, 2)}\n`);
-    console.log(`stress iteration weights: ${mined.size} file(s) mined from ${logs.length} log(s) into ${STRESS_ITERATION_WEIGHTS} (${merged.size} total)`);
+    console.log(`stress iteration weights: ${mined.size} file(s) mined from ${logs.length} log(s) into ${path} (${merged.size} total)`);
     return 0;
   }
   console.error('usage: bun scripts/stress/gate.ts plan|report --mode gate|race-hunt [--plan <plan.json>] [--manifests <dir>] [--json <out>] | mine-iterations <stress-shard.log>…');

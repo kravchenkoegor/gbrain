@@ -24,6 +24,7 @@ import { redactUrlsInText } from './url-redact.ts';
 import { parseRepoBase } from './repo-base.ts';
 import { recordAgentContractEvent } from './agent-contract-log.ts';
 import { cliRouting, pinRouting, type FixRouting } from './fix-routing.ts';
+import { noteCliErrorCode } from './telemetry/error-tally.ts';
 
 export const CONTRACT_VERSION = 1 as const;
 
@@ -33,7 +34,7 @@ export type Next = 'run' | 'ask_user' | 'tell_user_to_run' | 'wait' | 'report';
 /** A fix expected to run longer than this is the user's or host admin's (`tell_user_to_run`), never the agent's. */
 export const AGENT_TOOL_LIMIT_MS = 120_000;
 export type Transport = 'cli' | 'stdio' | 'http';
-export type Surface = 'verbs' | 'starter' | 'full';
+export type Surface = 'verbs' | 'core' | 'starter' | 'full';
 export type ErrorClass = 'caller' | 'consent' | 'retryable' | 'unavailable' | 'server' | 'host_only';
 
 export interface McpCall { tool: string; arguments: Record<string, unknown> }
@@ -343,7 +344,8 @@ export function noticeBlock(n: RenderedNotice): string {
 
 const HTTP_DROP_KEYS = new Set(['pid', 'lock_owner', 'path', 'data_dir', 'database_path', 'asset']);
 const ABS_PATH_RE = /(?:^|(?<=[\s'"`(=]))(?:\/(?:home|Users|root|tmp|var|private|opt|srv|mnt|etc)\/[^\s'"`)]*|[A-Za-z]:\\[^\s'"`)]*|~\/[^\s'"`)]*)/g;
-const PID_RE = /\b(PID|pid)\s*[:=]?\s*\d+/g;
+// No letter or digit before it, so `owner_pid=123` in a detail is redacted too (`\b` does not break after `_`).
+const PID_RE = /(?<![A-Za-z0-9])(PID|pid)\s*[:=]?\s*\d+/g;
 const KEY_NAME_RE = /\b[A-Z][A-Z0-9]*_(?:API_KEY|TOKEN|SECRET)\b/g;
 
 function redactString(s: string): string {
@@ -785,6 +787,15 @@ function dbParts(e: unknown, ctx: AgentErrorContext): EnvelopeParts | undefined 
       ...(verb ? { detail: 'schema_missing', protocol_version: 1 as const } : {}),
     };
   }
+  if (d.reason === 'storage_interrupted') {
+    // #10408: a fault on the database host's storage; db-repair only probes the connection, which still answers.
+    return {
+      error: verb ? 'unavailable' : 'database_error', code: verb ? 'unavailable' : 'database_error', reason: d.reason,
+      message: d.message, suggestion: `${formatDbAccessMarker(d)}. ${d.remediation}`,
+      fix: { consent: [], actor: 'host_admin', why: d.remediation, requires_exclusive: false },
+      ...(verb ? { detail: d.reason, protocol_version: 1 as const } : {}),
+    };
+  }
   return {
     error: verb ? 'unavailable' : 'database_error', code: verb ? 'unavailable' : 'database_error', reason: d.reason,
     message: d.message, suggestion: `${formatDbAccessMarker(d)}. ${d.remediation} Run: gbrain db-repair`,
@@ -869,6 +880,7 @@ export function projectionConflictLine(e: unknown, command: string): string | nu
 export function renderCliError(e: unknown, opts: { json: boolean; command: string; tty: boolean }): CliErrorRender {
   const env = toAgentError(e, { transport: 'cli', command: opts.command, render: cliRenderContext() });
   const exitCode = exitCodeForCode(env.code, env.reason);
+  noteCliErrorCode(env.code);
   if (opts.json) return { stdout: `${JSON.stringify(env, null, 2)}\n`, exitCode };
   const lines = [`Error [${env.code}]: ${env.message}`];
   const relay = env.fix && !env.fix.command && env.fix.mcp ? `call ${env.fix.mcp.tool} over MCP with ${JSON.stringify(env.fix.mcp.arguments)}` : undefined;

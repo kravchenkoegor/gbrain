@@ -65,7 +65,8 @@ import {
 } from '../core/bootstrap/hooks.ts';
 import { removeCodexHooks, writeCodexHooks } from '../core/bootstrap/codex-hooks.ts';
 import { ensureHookLauncher, hookLauncherPath } from '../core/setup/hook-launcher.ts';
-import { isRegistrationSurface, registeredAdvertise, registeredSurface, REGISTRATION_ADVERTISE, REGISTRATION_SURFACE, registrationAdvertise, stdioServeArgv } from '../core/mcp-registration.ts';
+import { isRegistrationSurface, registeredAdvertise, registeredSurface, registrationAdvertise, stdioServeArgv } from '../core/mcp-registration.ts';
+import { harnessDefaultProfile } from './setup-codex-default.ts';
 import type { McpSurface } from '../mcp/surface.ts';
 import {
   guardReceiptOverwrite,
@@ -148,7 +149,7 @@ Subcommands (run \`gbrain bootstrap status\` first — it is the resume entrypoi
                                   magic moment, scans, hooks smoke). Exit 0 or not done.
   attach [--harness H]            Machine two: adopt a cloned agent workspace.
   harness [--harness claude-code|codex|opencode|all] [--url U | --port N] [--source ID]
-          [--token-name NAME | --token TOK] [--name MCPNAME] [--project DIR]...
+          [--token-name NAME | --token TOK | --token-file PATH] [--name MCPNAME] [--project DIR]...
           [--no-hooks] [--no-capture] [--force] [--status] [--remove [--dry-run]] [--refresh-skills] [--yes] [--json]
           [--seat <label> | --no-seat]
                                   Wire framework-spawned Claude Code / Codex / opencode
@@ -207,8 +208,8 @@ const SUBCOMMAND_HELP: Record<string, string> = {
     '  whole history for secrets first; --scan-timeout gives a long history more time (default 300).',
   hooks:
     'gbrain bootstrap hooks [--harness claude-code|codex|opencode] [--repair] [--no-hooks] [--gbrain-bin <path>]\n' +
-    '                       [--seat <label> | --no-seat] [--surface verbs|starter|full] [--adopt [--name <server>]]\n' +
-    `  Register MCP (--surface ${REGISTRATION_SURFACE} --advertise ${REGISTRATION_ADVERTISE} unless given; a replaced entry keeps its surface, full when unreadable) (+ per-turn hooks on Claude Code, ON by default; --no-hooks opts out).\n` +
+    '                       [--seat <label> | --no-seat] [--surface verbs|core|starter|full] [--adopt [--name <server>]]\n' +
+    `  Register MCP (unless given: Codex --surface core, Claude Code and opencode --surface starter --advertise verbs; config mcp.default_surface_<harness> turns a harness's default; a replaced entry keeps its surface, full when unreadable) (+ per-turn hooks on Claude Code, ON by default; --no-hooks opts out).\n` +
     '  --seat credits captured sessions to this agent seat (kept on re-install; --no-seat clears it; --seat off records none).\n' +
     '  --adopt (Codex): record the project .codex/config.toml server you manage yourself as the wire evidence after a passing verify; writes no config.',
   verify:
@@ -229,7 +230,7 @@ const SUBCOMMAND_HELP: Record<string, string> = {
   // false, so `--help` after the subcommand name ran the harness apply path.
   harness:
     'gbrain bootstrap harness [--harness claude-code|codex|opencode|all] [--url U | --port N] [--source ID]\n' +
-    '                       [--token-name NAME | --token TOK] [--name MCPNAME] [--project DIR]...\n' +
+    '                       [--token-name NAME | --token TOK | --token-file PATH] [--name MCPNAME] [--project DIR]...\n' +
     '                       [--no-hooks] [--no-capture] [--force] [--status] [--remove [--dry-run]] [--yes] [--json]\n' +
     '                       [--seat <label> | --no-seat]\n' +
     '  Wire framework-spawned Claude Code / Codex / opencode sessions to a RUNNING `gbrain serve --http`\n' +
@@ -1109,8 +1110,8 @@ async function runHooks(
   // registration through anyway.
   const mcpEvenIfPlugin = rest.includes('--mcp-even-if-plugin');
   const surfaceArg = rest.includes('--surface') ? flagValue(rest, '--surface') ?? '' : undefined;
-  if (surfaceArg !== undefined && !isRegistrationSurface(surfaceArg)) { console.error(`unknown --surface '${surfaceArg}' — pass --surface verbs, starter, or full`); return 2; }
-  const surfaceFlag = surfaceArg ?? null;
+  if (surfaceArg !== undefined && !isRegistrationSurface(surfaceArg)) { console.error(`unknown --surface '${surfaceArg}' — pass --surface verbs, core, starter, or full`); return 2; }
+  const surfaceFlag = surfaceArg ?? null, { profile } = await harnessDefaultProfile(harness, loadConfigFileOnly(), { note: (n) => console.error(`note: ${n}`), probe: surfaceArg === undefined });
 
   const state = readManifest(ws);
   if (state.state !== 'initialized') {
@@ -1294,7 +1295,7 @@ async function runHooks(
       // analog exists — the sharing warning below is the mitigation).
       const configPath = mcpScope === 'project' ? opencodeProjectConfigPath(ws) : opencodeGlobalConfigPath();
       const ocLauncher = mcpScope === 'project' ? [] : [hookLauncherPath(home)];
-      const command = [...ocLauncher, ...stdioServeArgv(mcpScope === 'project' ? 'gbrain' : gbrainBin, surfaceFlag ?? undefined, registrationAdvertise({ userChoseSurface: surfaceFlag !== null }))];
+      const command = [...ocLauncher, ...stdioServeArgv(mcpScope === 'project' ? 'gbrain' : gbrainBin, surfaceFlag ?? profile.surface, registrationAdvertise({ userChoseSurface: surfaceFlag !== null, profile }))];
       const entry = {
         kind: 'local' as const,
         name: 'gbrain',
@@ -1451,7 +1452,7 @@ async function runHooks(
     const buildArgvs = (surface?: McpSurface | null, advertise?: McpSurface | null) => harness === 'claude-code'
       ? registerClaudeMcp({ gbrainBin, scope: mcpScope, sourceId, surface, advertise, ...(gbrainHome ? { gbrainHome } : {}), ...(hookLauncher ? { hookLauncher } : {}) })
       : registerCodexMcp({ gbrainBin, sourceId, surface, advertise, ...(gbrainHome ? { gbrainHome } : {}), ...(hookLauncher ? { hookLauncher } : {}) });
-    const argvs = mcpPluginOwned ? [] : buildArgvs(surfaceFlag ?? undefined, registrationAdvertise({ userChoseSurface: surfaceFlag !== null }));
+    const argvs = mcpPluginOwned ? [] : buildArgvs(surfaceFlag ?? profile.surface, registrationAdvertise({ userChoseSurface: surfaceFlag !== null, profile }));
     if (argvs.length && hookLauncher) try { ensureHookLauncher(hookLauncher); } catch (e) { console.error(`MCP registration skipped: ${(e as Error).message}`); return 1; }
     for (const argv of argvs) {
       const mcpName = argv[3] ?? 'gbrain'; // ['<host>','mcp','add',<name>,…]
@@ -2065,11 +2066,11 @@ export async function runBootstrap(args: string[], opts: RunBootstrapOpts = {}):
   }
 
   const home = resolveGbrainHome();
+  if (sub === 'verify' && !rest.includes('--workspace')) {
+    const sv = await import('./setup-verify.ts');
+    if (sv.isSetupOnlyInstall(process.cwd(), home)) return sv.runSetupVerify(rest, { delegatedFromBootstrap: true });
+  }
   const t0 = Date.now();
-  // The install log records the PHASE name, and the hooks subcommand is the
-  // 'wire' phase (status.ts phase list) — one mapping, used at every log site.
-  // 'harness' is its own log phase (NOT a status.ts phase — that list is
-  // CI-pinned; install.jsonl phase names are free-form telemetry).
   const logPhaseName = sub === 'hooks' ? 'wire' : sub;
 
   let ws: string;

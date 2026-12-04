@@ -64,7 +64,7 @@ jobs:
       scale: ${{ steps.dynamic-ci.outputs.scale }}
     steps:
       - id: dynamic-ci
-        uses: trunk-io/dynamic-ci@5bcddbf3615c2b032c21eed1b514c91164bda4a8  # v1 (v0.1.7)
+        uses: trunk-io/dynamic-ci@09739668b8d766d05e3dbf6f3eb0159da6597aaf  # v1 (v0.1.12)
         continue-on-error: true
         timeout-minutes: 3
         with:
@@ -146,7 +146,7 @@ jobs:
                 # The PR files API returns at most 3000 files; an unknown diff runs the tier.
                 run=true
               elif files=$(gh api --paginate "repos/$REPO/pulls/$PR/files?per_page=100" --jq '.[].filename'); then
-                if printf '%s\n' "$files" | grep -Eq "$paths"; then run=true; fi
+                if grep -Eq "$paths" <<< "$files"; then run=true; fi
               else
                 run=true
               fi

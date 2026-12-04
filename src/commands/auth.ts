@@ -178,12 +178,9 @@ export function renderTokenScopes(scopes: unknown): string {
 }
 
 async function list(json: boolean) {
-  await withConfiguredSql(async (sql) => {
-    // SELECT * reads every schema generation (private_pages and private_facts arrive with their migrations; absent reads as none).
-    const rows = await sql`
-      SELECT * FROM access_tokens
-      ORDER BY created_at DESC
-    `;
+  await withConfiguredSql(async (sql, engine) => {
+    // The engine read is SELECT *, so every schema generation reads (private_pages and private_facts arrive with their migrations; absent reads as none).
+    const rows = await engine.listAccessTokens();
     const memberStatus = await (await import('../core/access/token-member-status.ts')).tokenMemberStatuses(sql, rows);
     if (json) {
       console.log(JSON.stringify(rows.map(r => ({
@@ -624,7 +621,7 @@ export interface RegisterScopedClientOpts {
   /** Per-client tool-surface tier, written via provider.rescopeClient — the
    * ONLY surface-column writer (sets surface_set_by='operator', the lock
    * request_tools cannot override). Never a raw column UPDATE. */
-  surface?: 'verbs' | 'starter' | 'full';
+  surface?: 'verbs' | 'core' | 'starter' | 'full';
   /** INSTALL_SURFACE_SET_BY when `surface` is an install default (the client lists the memory verbs). */
   surfaceSetBy?: 'operator' | typeof INSTALL_SURFACE_SET_BY;
   /** Result of preflightOauthClientColumns — decides which optional-column
@@ -646,7 +643,7 @@ export interface RegisteredClient {
   redirectUris: string[];
   sourceId: string;
   federatedRead: string[];
-  surface?: 'verbs' | 'starter' | 'full';
+  surface?: 'verbs' | 'core' | 'starter' | 'full';
   tokenTtl?: number;
   created: { source: boolean };
   /** Previous surface row value when opts.surface was written (for the
@@ -713,7 +710,7 @@ export async function registerScopedClient(
     }
   }
 
-  let surfaceApplied: 'verbs' | 'starter' | 'full' | undefined;
+  let surfaceApplied: 'verbs' | 'core' | 'starter' | 'full' | undefined;
   let surfaceOld: string | null | undefined;
   let surfaceSkipped = false;
   if (opts.surface !== undefined) {
@@ -848,9 +845,9 @@ async function registerClient(name: string, args: string[]) {
  * surface AND surface_set_by); one of the three known surfaces → itself;
  * anything else → undefined (caller errors out). Exported for unit tests.
  */
-export function parseRescopeSurfaceValue(value: string): 'verbs' | 'starter' | 'full' | null | undefined {
+export function parseRescopeSurfaceValue(value: string): 'verbs' | 'core' | 'starter' | 'full' | null | undefined {
   if (value === 'clear') return null;
-  if (value === 'verbs' || value === 'starter' || value === 'full') return value;
+  if (value === 'verbs' || value === 'core' || value === 'starter' || value === 'full') return value;
   return undefined;
 }
 
@@ -1418,7 +1415,7 @@ ${PRIVATE_FACTS_HELP}
      --source <id>                                        New write source
      --federated-read <id1,id2,...>                       New read-scope source list
      --bound-slug-prefixes <p1,p2|none>                   Replace the slug-prefix write fence ('none' clears it)
-     --surface <verbs|starter|full|clear>                 Pin the client's MCP tool surface (operator lock —
+     --surface <verbs|core|starter|full|clear>            Pin the client's MCP tool surface (operator lock —
                                                           request_tools cannot override; 'clear' removes the pin
                                                           so server/config resolution applies again). Always
                                                           bounded by the server's --surface ceiling.
