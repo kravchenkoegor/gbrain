@@ -42,19 +42,22 @@ and prints it. In CI, each red job's step summary lists the failing tests with a
 
 ## CI runner capacity
 
-Repository-owned Linux validation jobs use ephemeral Ubicloud runners pinned to
-Ubuntu 24.04. The Ubicloud Managed Runners GitHub App must have access to this
-repository and active billing in its connected project; runner labels alone do
-not grant access. No Ubicloud API token is passed to workflow jobs.
+High-concurrency validation suites use ephemeral Ubicloud runners pinned to
+Ubuntu 24.04, while low-concurrency workflows and planning/helper jobs run on
+GitHub-hosted `ubuntu-latest`. The Ubicloud Managed Runners GitHub App must
+have access to this repository and active billing in its connected project;
+runner labels alone do not grant access. No Ubicloud API token is passed to
+workflow jobs.
 
 | Workload | Runner | Capacity |
 | --- | --- | --- |
-| PgBouncer/RLS deployment matrix, unit shards, slow and eval jobs, BrainBench, admin browser, shared-skills compatibility, read latency, native Linux cells, OpenClaw startup, JSONB parity, PR serial pool, E2E backend matrix, Tier 2, coverage reports and Semgrep | `ubicloud-standard-4-ubuntu-2404` | 4 vCPU, 16 GB RAM |
-| Nightly coverage serial pool, `verify`, E2E graduation shards | `ubicloud-standard-8-ubuntu-2404` | 8 vCPU, 32 GB RAM |
-| E2E Tier 1 (its CLI `init` spawns exceed their timeouts on 4 vCPUs), label-gated and nightly heavy-tests jobs | `ubicloud-standard-16-ubuntu-2404` | 16 vCPU, 64 GB RAM |
+| PgBouncer/RLS deployment matrix, unit shards, slow and eval jobs, BrainBench, admin browser, shared-skills compatibility, read latency, native Linux cells, OpenClaw startup, JSONB parity, PR serial pool, E2E backend matrix, Tier 2 and coverage reports | `ubicloud-standard-4-ubuntu-2404` | 4 vCPU, 16 GB RAM |
+| Nightly coverage serial pool, `verify`, E2E graduation shards, PGLite crash robot and scale tier | `ubicloud-standard-8-ubuntu-2404` | 8 vCPU, 32 GB RAM |
+| E2E Tier 1 (its CLI `init` spawns exceed their timeouts on 4 vCPUs), production soak cells (the 601k-page Postgres search speed gate needs 16 vCPUs to stay under 3 s p95), label-gated and nightly heavy-tests jobs | `ubicloud-standard-16-ubuntu-2404` | 16 vCPU, 64 GB RAM |
 | Label-gated heavy test suite | `ubicloud-standard-30-ubuntu-2404` | 30 vCPU, 120 GB RAM |
 | Native ARM64 glibc and musl tests | `ubicloud-standard-4-arm-ubuntu-2404` | 4 vCPU |
-| Selected E2E (one Bun process each), persistence soak, reconciliation crashes, planning, status aggregation, dependency audit, gitleaks, security regressions and actionlint | `ubicloud-standard-2-ubuntu-2404` | 2 vCPU, 8 GB RAM |
+| Selected E2E (one Bun process each), persistence soak, reconciliation crashes, planning, status aggregation, dependency audit, gitleaks and security regressions | `ubicloud-standard-2-ubuntu-2404` | 2 vCPU, 8 GB RAM |
+| Low-concurrency workflows (Semgrep, actionlint, TLA+, Rust engine Linux jobs, upgrade matrix, convergence nightly, watchers, harness check, skill-resolver benches, full-ci dispatch and planning/scope helpers) | `ubuntu-latest` | GitHub-hosted |
 
 macOS and Windows matrices stay on GitHub-hosted runners. Release building and
 publishing also stay unchanged. The pinned upstream OSV reusable workflow does
@@ -80,6 +83,76 @@ runner: more CPU does not shorten a single-process job; critical path
 comes first, vCPU-minutes second.
 `test/scripts/ci-runner-routing.test.ts` pins capacity and platform routing;
 `.github/actionlint.yaml` declares the exact custom runner labels.
+
+### Rust master preservation
+
+`rust-master-preserved-base.yml` runs `Rust master preserved (base)` on
+`pull_request_target` to master. Its YAML and checker come from master. The job
+fetches candidate objects as data and never checks out or executes candidate code.
+It uses only read-only contents permission and no secrets or package installation.
+
+`rust-master-preserved.yml` keeps `Rust master preserved (advisory)` on
+`pull_request`. Candidate YAML controls this extra signal, so it is not the
+required-check candidate. The base-branch check takes effect only after this PR is
+merged; until then the in-PR job is the only signal.
+
+Both workflows select matching Rust branches or the checker's explicit Rust paths and engine-wiring set.
+For addon code, selection covers files matching `src/commands/rust-*` or directly importing
+`src/core/rust-engine/addon-loader.ts`. The checker computes direct literal importers from committed
+candidate, merge-base and current-master blobs, including type imports, dynamic imports, re-exports, `require` and `require.resolve` calls; it never executes them.
+Scanning master also selects deleted or renamed importers and removed imports. Each side's committed
+`tsconfig.json` supplies `compilerOptions.paths` and `baseUrl`, including `@/*` to `src/*`.
+Exact and single-wildcard aliases resolve before loader matching. Only absent, `.` or `./` baseUrl is supported; other values and unsupported paths shapes fail closed with named errors. Non-object config or compilerOptions also fails closed. `tsconfig.json` is read as JSONC (comments and trailing commas allowed); invalid JSONC/config fails closed.
+Named limit: tsconfig `extends` is not resolved. Nonliteral imports and transitive-only importers are outside this bounded rule.
+Quoted and backtick literal paths count. Literal loader spellings normalize `.ts`, `.js`, no extension and `/index` forms before matching.
+Named limit: the `$&` and `$1` alias fixtures run end to end, but path normalization drops the affected segment, so they cannot tell split/join expansion from `String.replace` token expansion.
+Named limit: a single- or double-quoted path that contains a backtick is cut at the backtick, so an alias importer of that form can skip selection. Backtick path support added this gap.
+Named limit: a template path with an interpolated segment before `/../` can normalize to the loader and select an unrelated PR (fails safe).
+An import path that holds a backslash escape or a line continuation selects inspection, because this text match does not decode escapes.
+Named limit: comments between `import`/`from` and the quoted path can bypass this text-based selector.
+Named limit: a byte-identical move (same mode and blob at a path the other tree lacks) is not an undo and passes. Moves match one to one among paths the PR touched, so one new copy cannot excuse two removed paths, and a master file the branch merely lacks is no move source. A split into several files, an edited move, a deleted duplicate, an empty file and a deliberate delete stay flagged as `UNLISTED_DELETION`. To record an intended delete, land a row in master's `scripts/master-preserved-allowlist.json` first (candidate rows are ignored after rollout): `{"path":"<path>","masterBlob":"<git rev-parse origin/master:<path>>","masterMode":"100644","headBlob":null,"headMode":null,"masterCommit":"<a master commit at or after the path's last change>","reason":"<why>"}`. The row expires once master changes the path again.
+Old content or an old mode restored alone is reported against the commits that changed it.
+Named limit: moves are not judged by destination, so a byte-identical move of `package.json` or a workflow passes; review must catch it.
+Named limit: a master change does not rerun the check on an unchanged PR head; merging current master before landing reruns it.
+Named limit: master history is read into one 128 MiB buffer; past that, selected PRs fail closed until the cap is raised.
+The checker compares the merge-base-to-head file list for plain branch names. With criss-cross history (several best merge bases) it routes on what merging the candidate would change in master (`git merge-tree`, every conflicted path included), so an unselected PR still passes; a selected one fails closed with `multiple_merge_bases`.
+Other files, including transitive-only addon importers, are outside scope. This is a named limit unless another selector matches.
+Conservative import text matches can select comments or strings; this can cause extra inspection, not execution.
+Unselected PRs report success without content inspection. Making the base check required is a separate repository setting.
+
+`bun scripts/check-master-preserved.ts` fetches master and inspects committed Git
+trees. It validates merge-base and cut-plan history, then compares differing paths
+against all master history, including merged branches and rename sources. Only paths changed by the candidate after its merge-base are inspected. Untouched
+files pass even when the branch is behind master. A real new Rust edit to a shared file
+passes without requiring exact equality with master. A stale copy of an older
+master blob fails, and the output names the undone master commits and paths.
+
+The base workflow reads the checker from `origin/master` and treats the PR tree
+only as Git data. It executes the checker outside the checkout with environment-file
+loading disabled. Only the advisory initial-guard run can use candidate code when master has no
+checker. The base workflow has no bootstrap route and fails if its checker is absent.
+
+Exceptions come from master's `scripts/master-preserved-allowlist.json`, not from
+the candidate. Each entry names `path`, `masterBlob`, `masterMode`, `headBlob`,
+`headMode` and `reason`. Both committed entries must match. An exception is inactive
+when master changes its bound path entry. Every exception names a `masterCommit`; a row whose commit is not
+an ancestor of master approves nothing and prints `IGNORED_EXCEPTION`. A stale-copy exception covers only the
+undone master commits its rows name, one row per `REVERTED` commit. A deletion or modified-resurrection exception
+lasts only while master leaves the path unchanged after its `masterCommit`; a later restore of the same pair
+does not reactivate it, even when a later merge picks a side that hid the change. Expiry counts every commit
+that changed the path after `masterCommit` and merges only where they differ from every parent; an older side
+commit that touched the path also expires it. Merges count only for what they change against their first parent, so unrelated merges
+keep approvals valid. A merge that kept its first parent over side content still counts as undone when a candidate copies that side content. A deletion needs explicit null `headBlob` and `headMode` values. Reason-only exceptions
+and wildcard paths are invalid.
+Known limit: reusing a renamed source can reject novel destination content.
+Use the existing exact exception mechanism or merge master plainly to clear it.
+
+Unlisted missing files fail as `UNLISTED_DELETION`; stale copies print `STALE_COPY`.
+Missing history, failed fetches and invalid trusted policies fail closed.
+
+Run the focused tests with
+`bun test test/scripts/check-master-preserved.test.ts test/scripts/rust-master-preserved-workflow.test.ts`.
+The script header documents the shared entry point for cut tools.
 
 ### Event parity
 
@@ -433,7 +506,7 @@ Test command tiers, each with a clear scope:
 | `bun run regen:all` | Regenerates every generated artifact (schema, migrations registry, error-code docs, protocol blocks, tool catalog, skills manifest, structural suites, `llms.txt` last, and the others in `scripts/regen-all.ts`) offline and keyless, and lists what changed; a second run changes nothing. `--check` is read-only and runs in `verify` as `check:regen-all`. `--goldens` also regenerates the offline contract goldens, a deliberate act each PR justifies; Postgres goldens are named with their own commands. | about a minute | After any change a freshness check flags; before `/ship`. |
 | `bun scripts/check-bytecode-parity.ts` | Builds the release compile line (read from `.github/workflows/release.yml`) for this host twice, as written and without `--bytecode --format=esm`, then runs a fixed command set (version, help, init, put, get, list, search, embed, query against a loopback embeddings stub, doctor, a `serve` MCP `tools/list`, `setup claude-code`, the skill-resolver hook) on a temporary PGLite brain with each binary. stdout, stderr and exit code must match and every command must succeed; only clock, ids, ports and timings are masked, and clock-driven decimals (7 or more places, such as recency scores) are compared within 1e-5; a failing step prints a short masked diff of the two outputs (`BYTECODE_PARITY_RAW=1` compares raw text, `--keep` keeps the work directory). CI runs it as a step of test.yml's verify job, not through `verify`'s CHECKS; `test/scripts/check-bytecode-parity.test.ts` pins the flags on every shipped compile line. | ~40s | When changing the compile line or anything the compiled binary prints. |
 | `bun run test:agent-voice` | The agent-voice recipe's vitest unit suite (`recipes/agent-voice/tests/unit`), via `scripts/test-agent-voice.sh`: installs pinned vitest + ws into a temporary prefix and links it as the recipe's `node_modules` for the run. Needs node + npm and registry access. CI runs it in test.yml's verify job. | ~10s | When touching `recipes/agent-voice/`. |
-| `scripts/ship-remote-tests.sh` | Pushes the branch, dispatches `test.yml` (or `--workflow`) on GitHub's runners for that branch or `--ref`, and waits with `gh run watch --exit-status`, so its exit code is the run's. Needs an authenticated `gh`; unlike `ci:ubicloud` it needs no Ubicloud credential and runs the workflow's own job inventory. | one CI run | Offloading the suite from a saturated local machine. |
+| `scripts/ship-remote-tests.sh` | Requires a clean working tree on push (unless `--no-push` or `--force`), pushes the branch, resolves the target commit (`--ref`, branch head when pushing, or the GitHub API remote branch SHA when `--no-push`, failing closed if unreadable), reuses/attaches to an existing passed or active full-profile `workflow_dispatch` run of `test.yml`/`e2e.yml` on that commit (refusing dispatch if the latest cheap-tier `pull_request` Test run failed unless `--force`), otherwise dispatches `test.yml` (or `--workflow`), fails closed if the new run cannot be identified, waits with `gh run watch --interval 30 --exit-status`, and verifies `full-suite`/`e2e-full-suite` succeeded. Needs authenticated `gh` and `jq`; unlike `ci:ubicloud` it needs no Ubicloud credential and runs the workflow's own job inventory. | one CI run | Offloading the suite from a saturated local machine. |
 | `bun run test:profile` | Reads a captured `bun test` log on stdin and prints the N slowest tests (`-n N`, default 10): `bun test 2>&1 \| bun run test:profile`. | seconds | Finding slow tests to fix or demote to `*.slow.test.ts`. |
 | `bun run test:admin` | Pinned Playwright Chromium tests for the production embedded admin UI, served with an isolated temporary home/cwd and in-memory PGLite. Exercises owner login, OAuth consent, registration, setup, and lifecycle actions. | seconds-to-minutes | When touching the admin browser flow; required `admin-browser` CI job. |
 
@@ -476,7 +549,7 @@ VMs are named `ubirun-<owner>-<epoch>-<suffix>-t<H>`; `UBI_OWNER` (your thread
 code) is required. `scripts/ubicloud/ubi-runner.sh usage` shows vCPUs by owner.
 A sleeping machine kills the run with no signal, so teardown never runs: on Capy, run
 `ci:ubicloud` as a watched background operation. After any interrupted run, check
-`ubi-runner.sh list --mine` and reap leftovers with `down NAME` (or `gc HOURS`, own VMs only).
+`ubi-runner.sh list --mine` and reap leftovers with `down NAME` (or `gc [HOURS]`, default 4 h, sparing unexpired TTL VMs).
 
 The project quota is 512 vCPUs, shared with PR CI; a full gate takes 64, or 160 when it is free.
 In a multi-lane wave, lanes run `ci:ubicloud:diff` or targeted suites (`bun
